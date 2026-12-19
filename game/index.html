@@ -1,0 +1,1552 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>空难模拟器 CRASH SIMULATOR — 第一人称飞行</title>
+<style>
+  html,body{margin:0;padding:0;background:#05070d;height:100%;overflow:hidden;
+    font-family:"Segoe UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(1200px 700px at 50% 40%,#16233d 0%,#05070d 70%)}
+  canvas{display:block;box-shadow:0 18px 70px rgba(0,0,0,.75),0 0 0 1px #2a3a5c;border-radius:6px;
+    background:#79b5e8;cursor:crosshair}
+  #hint{position:fixed;left:50%;bottom:8px;transform:translateX(-50%);color:#8fa8c8;
+    font-size:12px;letter-spacing:.08em;pointer-events:none;text-shadow:0 1px 3px #000}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<div id="hint">空难模拟器 CRASH SIMULATOR · Enter 起飞 · 方向键/WASD 驾驶 · Shift/Ctrl 油门 · G 起落架 · Space 襟翼/刹车 · P 暂停 · M 静音</div>
+<script>
+"use strict";
+/* =====================================================================
+   空难模拟器 CRASH SIMULATOR
+   第一人称驾驶舱伪3D飞行：跑道起飞 → 爬升 → 巡航天气危险 → 下降 → 落地
+   12 条航线 · 每条 64 个检查环 · 10 种天气/机械危险 · 全离线单文件
+   ===================================================================== */
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const W=1280,H=720,TAU=Math.PI*2;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const lerp=(a,b,t)=>a+(b-a)*t;
+const rad=d=>d*Math.PI/180, deg=r=>r*180/Math.PI;
+function angDiff(a,b){let d=(a-b)%360;if(d>180)d-=360;if(d<-180)d+=360;return d;}
+function fmt(n,d){return Number(n).toFixed(d===undefined?0:d);}
+function pad(n,l){n=String(Math.round(n));while(n.length<(l||3))n='0'+n;return n;}
+/* 可复现伪随机：同一航线每次生成的地形/检查环/危险一致 */
+function RNG(seed){let s=seed>>>0||1;return function(){s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+function hash2(x,z){let h=(x*374761393+z*668265263)>>>0;h=(h^(h>>13))*1274126177>>>0;return ((h^(h>>16))>>>0)/4294967296;}
+
+/* ---------------- 12 条航线 ----------------
+   from/to 机场, dist 海里, bearing 航向, seed 地形种子, diff 难度1-3,
+   tod 时刻(0黎明 .5正午 1黄昏), biome 地貌, pax 乘客数, cargo 货物       */
+const ROUTES=[
+ {from:"首都国际机场",to:"海滨国际机场",code:"PEK→TAO",dist:142,bearing:118,seed:1101,diff:1,tod:.34,biome:"coast",pax:148,cargo:"海鲜冷链"},
+ {from:"云贵高原机场",to:"雪山门户机场",code:"KMG→LJG",dist:168,bearing:302,seed:2202,diff:3,tod:.18,biome:"mountain",pax:132,cargo:"高原药材"},
+ {from:"江南水乡机场",to:"湖畔新城机场",code:"HGH→WUX",dist:96, bearing:332,seed:3303,diff:1,tod:.46,biome:"lake",pax:176,cargo:"丝绸与茶叶"},
+ {from:"西北大漠机场",to:"绿洲边城机场",code:"URC→KHG",dist:210,bearing:248,seed:4404,diff:2,tod:.72,biome:"desert",pax:121,cargo:"哈密瓜"},
+ {from:"东北林海机场",to:"冰城国际机场",code:"HRB→CGQ",dist:118,bearing:176,seed:5505,diff:2,tod:.12,biome:"forest",pax:159,cargo:"林下山参"},
+ {from:"巴蜀盆地机场",to:"江城国际机场",code:"CTU→CKG",dist:154,bearing:96, seed:6606,diff:2,tod:.55,biome:"river",pax:188,cargo:"火锅底料"},
+ {from:"岭南花城机场",to:"海岛度假机场",code:"CAN→SYX",dist:196,bearing:202,seed:7707,diff:2,tod:.86,biome:"coast",pax:201,cargo:"热带水果"},
+ {from:"中原枢纽机场",to:"古都国际机场",code:"CGO→XIY",dist:132,bearing:268,seed:8808,diff:1,tod:.40,biome:"plain",pax:167,cargo:"文创礼盒"},
+ {from:"雪域高原机场",to:"峡谷门户机场",code:"LXA→LZY",dist:188,bearing:88, seed:9909,diff:3,tod:.26,biome:"mountain",pax:108,cargo:"氧气瓶"},
+ {from:"草原之都机场",to:"边境口岸机场",code:"HET→ERL",dist:126,bearing:344,seed:1010,diff:2,tod:.62,biome:"plain",pax:97, cargo:"奶制品"},
+ {from:"雨林秘境机场",to:"澜沧江机场",  code:"JHG→SYM",dist:104,bearing:142,seed:1111,diff:3,tod:.80,biome:"forest",pax:86, cargo:"普洱茶饼"},
+ {from:"极光小镇机场",to:"午夜太阳机场",code:"JMU→HEK",dist:174,bearing:18, seed:1212,diff:3,tod:.95,biome:"lake",pax:74, cargo:"极光摄影器材"}
+];
+const RINGS_PER_ROUTE=64;
+
+/* ---------------- 10 种危险 ----------------
+   每种都真实改变操控/仪表/机体；按提示正确处置可大幅减伤 ------------- */
+const HAZARDS={
+ storm:  {name:"雷暴云团",icon:"⛈",color:"#ffd23f",dur:26,tip:"绕开航线中心或下降高度避开雷暴核",
+          warn:"前方雷暴云团！强降水与下击暴流"},
+ cross:  {name:"强侧风",  icon:"🌬",color:"#7ee0ff",dur:24,tip:"向风来的方向压坡度修正航向（蟹行）",
+          warn:"侧风 38 节！飞机被持续吹偏航线"},
+ icing:  {name:"机翼结冰",icon:"❄",color:"#bfe9ff",dur:30,tip:"下降到暖层（降低高度）并加大油门",
+          warn:"机翼结冰！升力下降、失速速度上升"},
+ fog:    {name:"浓雾",    icon:"🌫",color:"#cfd8e3",dur:26,tip:"盯住金色检查环与仪表，不要靠目视",
+          warn:"能见度不足 400 米，目视参考丢失"},
+ birds:  {name:"鸟群",    icon:"🕊",color:"#ffb37e",dur:14,tip:"立刻爬升或下降，避开鸟群高度层",
+          warn:"前方大群候鸟！撞击会损坏发动机"},
+ engine: {name:"单发失效",icon:"🔥",color:"#ff5a4e",dur:34,tip:"保持速度 170 节以上，靠单发维持飞行",
+          warn:"左发动机失效起火！推力减半"},
+ turb:   {name:"晴空颠簸",icon:"〰",color:"#c9a7ff",dur:22,tip:"减速到 220 节以下，系好安全带",
+          warn:"强颠簸！乘客尖叫，机体受力过大"},
+ hail:   {name:"冰雹",    icon:"🧊",color:"#9fd8ff",dur:20,tip:"下降高度离开冰雹层，保护风挡",
+          warn:"冰雹区！风挡与机鼻正在被砸"},
+ bolt:   {name:"雷电击中",icon:"⚡",color:"#fff36b",dur:16,tip:"仪表短暂失灵，靠姿态仪保持平飞",
+          warn:"雷电击中机身！航电系统闪烁重启"},
+ leak:   {name:"燃油泄漏",icon:"⛽",color:"#ff9d5c",dur:36,tip:"减小油门省油，尽快直飞目的地",
+          warn:"燃油泄漏！油量下降速度翻倍"}
+};
+const HAZARD_KEYS=Object.keys(HAZARDS);
+
+/* ---------------- 全局状态 ---------------- */
+let state="title";            // title | flying | paused | debrief | crash
+let routeIdx=0, route=ROUTES[0];
+let S=null;                   // 一次飞行的全部状态
+let keys={}, mouse={x:W/2,y:H/2,down:false,steer:false};
+let shotMode=null, timeNow=0, lastTs=0, shakeT=0, flashT=0, boltSeed=1;
+let audio=null, muted=false;
+
+function newFlight(idx){
+  routeIdx=((idx%ROUTES.length)+ROUTES.length)%ROUTES.length;
+  route=ROUTES[routeIdx];
+  const rnd=RNG(route.seed*7919+13);
+  /* 64 个检查环：沿航线均匀分布，横向/高度带正弦漂移，首尾对准跑道 */
+  const rings=[];
+  for(let i=0;i<RINGS_PER_ROUTE;i++){
+    const t=(i+0.5)/RINGS_PER_ROUTE;
+    const endFade=Math.min(1,Math.min(t,1-t)*9);           // 两端收回中心线
+    rings.push({
+      t:t,
+      x:Math.sin(t*9.2+route.seed)*620*endFade+(rnd()-0.5)*260*endFade,
+      alt:clamp(650+Math.sin(t*Math.PI)*5200+(rnd()-0.5)*900,420,7200),
+      r:340+route.diff*30, state:"wait"                     // wait|hit|miss
+    });
+    if(i<3)rings[i].alt=500+i*650;                          // 起飞爬升环
+    if(i>=RINGS_PER_ROUTE-3)rings[i].alt=1900-(i-(RINGS_PER_ROUTE-3))*620; // 进近环
+  }
+  /* 危险事件表：难度越高越多，避开起飞/落地最后 4% */
+  const hazards=[],nHaz=7+route.diff*3;
+  for(let i=0;i<nHaz;i++){
+    const t=0.10+0.80*(i+rnd()*0.8)/nHaz;
+    hazards.push({t:t,type:HAZARD_KEYS[Math.floor(rnd()*HAZARD_KEYS.length)],
+                  fired:false,active:0,handled:0});
+  }
+  /* 沿途地景物件 900 个：树/房/楼/塔/风车/灯塔/船，渲染时按距离投影 */
+  const scenery=[];
+  const kinds=["tree","tree","tree","house","house","building","tower","windmill","lighthouse","boat","barn","silo"];
+  for(let i=0;i<900;i++){
+    scenery.push({t:rnd(),x:(rnd()-0.5)*7600,kind:kinds[Math.floor(rnd()*kinds.length)],
+                  s:0.7+rnd()*1.5,hue:rnd()});
+  }
+  scenery.sort((a,b)=>a.t-b.t);
+  const clouds=[];
+  for(let i=0;i<150;i++)clouds.push({t:rnd(),x:(rnd()-0.5)*9000,alt:2600+rnd()*5200,s:0.6+rnd()*1.8,dark:rnd()});
+  clouds.sort((a,b)=>a.t-b.t);
+  S={
+    t:0, prog:0, x:0, alt:0, speed:0, heading:route.bearing, pitch:0, roll:0,
+    throttle:0, vs:0, fuel:100, hull:100, mood:92, score:0, gear:true, flaps:0,
+    airborne:false, phase:"起飞滑跑 TAKEOFF", rings:rings, hazards:hazards,
+    scenery:scenery, clouds:clouds, log:[], ringHit:0, ringMiss:0,
+    activeHaz:null, wind:0, windDir:0, stall:false, warnLights:{},
+    maxAlt:0, topSpeed:0, distFlown:0, paxSick:0, goArounds:0,
+    touchdownVS:0, landed:false, crashReason:"", grade:"", checklistMsg:"",
+    msg:"", msgT:0, msgColor:"#fff", ils:0, responseGood:0, responseBad:0
+  };
+  log("塔台",route.from+" 塔台：跑道 "+pad(route.bearing/10,2)+" 可以起飞，顺风顺水。","#9fe8ff");
+  log("机长","检查单完成。"+route.pax+" 名乘客，货物："+route.cargo+"。目标 "+route.to+"。","#ffe9a8");
+  log("系统","航线 "+route.code+" · "+route.dist+" 海里 · "+RINGS_PER_ROUTE+" 个检查环 · 预计危险 "+hazards.length+" 处。","#c9d6ea");
+  return S;
+}
+function log(who,text,color){
+  if(!S)return;
+  S.log.push({who:who,text:text,color:color||"#dbe7f5",t:S.t});
+  if(S.log.length>40)S.log.shift();
+}
+function banner(text,color){S.msg=text;S.msgT=4.2;S.msgColor=color||"#ffd23f";}
+
+/* 地形高度（英尺）：两端机场为 0，中段按地貌起伏 */
+function terrainAlt(t,x){
+  const endFade=Math.min(1,Math.min(t,1-t)*14);
+  let base=0;
+  if(route.biome==="mountain")base=2400+Math.sin(t*40+route.seed)*1100+Math.abs(x)*0.16;
+  else if(route.biome==="desert")base=420+Math.sin(t*26)*260;
+  else if(route.biome==="forest")base=760+Math.sin(t*33+2)*420;
+  else if(route.biome==="lake"||route.biome==="coast")base=180+Math.sin(t*22)*150;
+  else if(route.biome==="river")base=520+Math.sin(t*29+4)*380;
+  else base=340+Math.sin(t*24+1)*220;
+  return Math.max(0,base*endFade);
+}
+function riverX(t){return Math.sin(t*17+route.seed*0.7)*1500;}
+function roadX(t){return Math.sin(t*11+3)*900+420;}
+
+/* ---------------- 音效：WebAudio 合成，无外部文件 ---------------- */
+function initAudio(){
+  if(audio||muted)return;
+  try{
+    const AC=window.AudioContext||window.webkitAudioContext; if(!AC)return;
+    const ac=new AC(),master=ac.createGain();master.gain.value=0.5;master.connect(ac.destination);
+    const eng=ac.createOscillator(),engG=ac.createGain(),engF=ac.createBiquadFilter();
+    eng.type="sawtooth";eng.frequency.value=52;engF.type="lowpass";engF.frequency.value=320;
+    engG.gain.value=0;eng.connect(engF);engF.connect(engG);engG.connect(master);eng.start();
+    const buf=ac.createBuffer(1,ac.sampleRate*2,ac.sampleRate),d=buf.getChannelData(0);
+    for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+    const wind=ac.createBufferSource();wind.buffer=buf;wind.loop=true;
+    const windF=ac.createBiquadFilter();windF.type="bandpass";windF.frequency.value=700;
+    const windG=ac.createGain();windG.gain.value=0;
+    wind.connect(windF);windF.connect(windG);windG.connect(master);wind.start();
+    audio={ac:ac,master:master,eng:eng,engG:engG,windG:windG,noiseBuf:buf};
+  }catch(e){audio=null;}
+}
+function beep(freq,dur,type,vol){
+  if(!audio||muted)return;
+  const ac=audio.ac,o=ac.createOscillator(),g=ac.createGain();
+  o.type=type||"sine";o.frequency.value=freq;
+  g.gain.setValueAtTime(vol||0.16,ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+dur);
+  o.connect(g);g.connect(audio.master);o.start();o.stop(ac.currentTime+dur);
+}
+function thunderSound(){
+  if(!audio||muted)return;
+  const ac=audio.ac,src=ac.createBufferSource();src.buffer=audio.noiseBuf;
+  const f=ac.createBiquadFilter();f.type="lowpass";f.frequency.setValueAtTime(900,ac.currentTime);
+  f.frequency.exponentialRampToValueAtTime(60,ac.currentTime+1.6);
+  const g=ac.createGain();g.gain.setValueAtTime(0.5,ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+1.8);
+  src.connect(f);f.connect(g);g.connect(audio.master);src.start();src.stop(ac.currentTime+1.9);
+}
+function updateAudio(){
+  if(!audio)return;
+  const on=(state==="flying"&&!muted)?1:0;
+  audio.eng.frequency.value=48+S.throttle*95+(S.activeHaz&&S.activeHaz.type==="engine"?-16:0);
+  audio.engG.gain.value=on*(0.02+S.throttle*0.075);
+  audio.windG.gain.value=on*clamp(S.speed/340,0,1)*0.10;
+}
+
+/* ---------------- 输入 ---------------- */
+window.addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(["arrowup","arrowdown","arrowleft","arrowright"," "].indexOf(k)>=0)e.preventDefault();
+  keys[k]=true; initAudio(); if(audio&&audio.ac.state==="suspended")audio.ac.resume();
+  if(state==="title"){
+    if(k==="arrowright"||k==="d"||k==="]")newFlight(routeIdx+1);
+    if(k==="arrowleft"||k==="a"||k==="[")newFlight(routeIdx-1);
+    if(k==="arrowdown"||k==="s")newFlight(routeIdx+4);
+    if(k==="arrowup"||k==="w")newFlight(routeIdx-4);
+    if(k==="enter"||k===" ")startFlight();
+  }else if(state==="flying"||state==="paused"){
+    if(k==="p")state=(state==="paused"?"flying":"paused");
+    if(k==="g"&&S.airborne){S.gear=!S.gear;log("副驾",S.gear?"起落架放下，三绿灯。":"起落架收起。","#9fe8ff");beep(S.gear?520:380,.14,"square",.08);}
+    if(k==="f"){S.flaps=(S.flaps+1)%3;log("副驾","襟翼 "+["收起","起飞位","着陆位"][S.flaps]+"。","#9fe8ff");}
+    if(k==="r"){newFlight(routeIdx);state="flying";banner("重新起飞 RESTART","#9fe8ff");}
+  }else if(state==="debrief"||state==="crash"){
+    if(k==="r"||k==="enter"){newFlight(routeIdx);state="flying";}
+    if(k==="escape"||k==="t"){newFlight(routeIdx);state="title";}
+  }
+  if(k==="m"){muted=!muted;if(S)banner(muted?"已静音 MUTE":"声音开启 SOUND ON","#c9d6ea");}
+});
+window.addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false;});
+function canvasPos(e){
+  const r=cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};
+}
+cv.addEventListener('pointermove',e=>{const p=canvasPos(e);mouse.x=p.x;mouse.y=p.y;});
+cv.addEventListener('pointerdown',e=>{
+  initAudio(); if(audio&&audio.ac.state==="suspended")audio.ac.resume();
+  const p=canvasPos(e);mouse.x=p.x;mouse.y=p.y;mouse.down=true;
+  if(state==="title"){
+    /* 点击航线卡片选中，点大按钮起飞 */
+    for(let i=0;i<ROUTES.length;i++){
+      const cx=140+(i%4)*252,cy=262+Math.floor(i/4)*70;
+      if(p.x>=cx&&p.x<=cx+238&&p.y>=cy&&p.y<=cy+62){newFlight(i);beep(660,.08,"sine",.1);return;}
+    }
+    if(p.x>=490&&p.x<=790&&p.y>=474&&p.y<=526)startFlight();
+  }else if(state==="debrief"||state==="crash"){
+    if(p.x>=440&&p.x<=640&&p.y>=596&&p.y<=646){newFlight(routeIdx);state="flying";}
+    if(p.x>=660&&p.x<=840&&p.y>=596&&p.y<=646){newFlight(routeIdx);state="title";}
+  }else if(state==="flying"){
+    mouse.steer=!mouse.steer;
+    banner(mouse.steer?"鼠标驾驶开启：移动鼠标控制俯仰/坡度":"鼠标驾驶关闭","#9fe8ff");
+  }
+});
+window.addEventListener('pointerup',()=>{mouse.down=false;});
+function fitCanvas(){
+  const s=Math.min(window.innerWidth/W,(window.innerHeight-26)/H);
+  cv.style.width=(W*s)+"px";cv.style.height=(H*s)+"px";
+}
+window.addEventListener('resize',fitCanvas);fitCanvas();
+
+function startFlight(){
+  newFlight(routeIdx);state="flying";
+  banner("全推力！跑道 "+pad(route.bearing/10,2)+" 起飞","#7dff9a");
+  beep(440,.16,"square",.1);setTimeout(()=>beep(880,.22,"square",.1),170);
+}
+
+/* ---------------- 危险：触发 / 处置判定 / 持续影响 ---------------- */
+function fireHazard(hz){
+  const def=HAZARDS[hz.type];
+  hz.active=def.dur;S.activeHaz=hz;
+  banner(def.icon+" "+def.warn,def.color);
+  log("警告",def.name+"："+def.tip,def.color);
+  if(hz.type==="cross"){S.wind=34+route.diff*4;S.windDir=(Math.random()<0.5?-1:1);}
+  if(hz.type==="bolt"){flashT=0.55;boltSeed=Math.random()*999;thunderSound();shakeT=Math.max(shakeT,0.5);}
+  if(hz.type==="storm"){thunderSound();}
+  if(hz.type==="engine"){shakeT=Math.max(shakeT,0.8);beep(196,.5,"sawtooth",.2);}
+  beep(880,.14,"square",.12);setTimeout(()=>beep(880,.14,"square",.12),200);
+}
+function hazardMitigated(type){
+  /* 玩家是否在做正确的处置动作 */
+  switch(type){
+    case "storm": return Math.abs(S.x)>520||S.alt<2600;
+    case "cross": return Math.abs(angDiff(S.heading,route.bearing))>4&&
+                          Math.sign(angDiff(S.heading,route.bearing))===-S.windDir;
+    case "icing": return S.alt<3000||S.throttle>0.82;
+    case "fog":   return Math.abs(S.x)<420;
+    case "birds": return Math.abs(S.vs)>650;
+    case "engine":return S.speed>168;
+    case "turb":  return S.speed<225;
+    case "hail":  return S.vs<-500||S.alt<2400;
+    case "bolt":  return Math.abs(S.roll)<14&&Math.abs(S.pitch)<9;
+    case "leak":  return S.throttle<0.62;
+  }
+  return false;
+}
+function updateHazard(dt){
+  for(const hz of S.hazards){
+    if(!hz.fired&&S.prog>=hz.t&&S.airborne){hz.fired=true;fireHazard(hz);}
+  }
+  const hz=S.activeHaz; if(!hz)return;
+  const def=HAZARDS[hz.type];
+  hz.active-=dt;
+  const good=hazardMitigated(hz.type);
+  if(good){hz.handled+=dt;S.responseGood+=dt;}
+  else{S.responseBad+=dt;}
+  const dmg=(good?0.16:1)*dt*route.diff;
+  switch(hz.type){
+    case "storm":
+      S.roll+=Math.sin(S.t*7.3)*26*dt;S.pitch+=Math.sin(S.t*5.1)*9*dt;
+      S.hull-=dmg*0.55;S.mood-=dmg*1.5;shakeT=Math.max(shakeT,0.25);
+      if(Math.random()<dt*0.24){flashT=0.4;boltSeed=Math.random()*999;thunderSound();}
+      break;
+    case "cross":
+      S.x+=S.windDir*S.wind*2.6*dt;S.roll+=S.windDir*7*dt;S.mood-=dmg*0.5;
+      break;
+    case "icing":
+      S.speed-=dt*(good?1.5:6.5);S.pitch-=dt*(good?0.2:1.5);S.hull-=dmg*0.22;
+      break;
+    case "fog":
+      S.mood-=dmg*0.45;break;
+    case "birds":
+      if(!good&&Math.random()<dt*0.30){
+        S.hull-=7;S.mood-=9;shakeT=0.7;banner("💥 撞鸟！机身受损，检查发动机","#ff5a4e");
+        log("机长","撞鸟！机体完整度 "+fmt(S.hull)+"%，继续飞行。","#ff9d8a");beep(140,.4,"sawtooth",.22);
+      }
+      break;
+    case "engine":
+      S.throttleCap=0.55;S.roll+=Math.sin(S.t*3)*5*dt;S.hull-=dmg*0.35;S.mood-=dmg*1.1;
+      break;
+    case "turb":
+      S.roll+=Math.sin(S.t*9.7)*34*dt;S.pitch+=Math.sin(S.t*8.3)*12*dt;
+      S.hull-=dmg*0.5;S.mood-=dmg*2.0;shakeT=Math.max(shakeT,0.4);
+      if(Math.random()<dt*0.2)S.paxSick++;
+      break;
+    case "hail":
+      S.hull-=dmg*0.85;S.mood-=dmg*1.2;shakeT=Math.max(shakeT,0.3);
+      break;
+    case "bolt":
+      S.heading+=Math.sin(S.t*13)*3.2*dt;S.hull-=dmg*0.3;
+      if(Math.random()<dt*0.5){flashT=0.3;boltSeed=Math.random()*999;}
+      break;
+    case "leak":
+      S.fuel-=dt*(good?0.30:0.62);S.mood-=dmg*0.6;
+      break;
+  }
+  if(hz.active<=0){
+    log("机长",def.name+" 已解除。"+(hz.handled>def.dur*0.45?"处置得当，乘客鼓掌。":"有惊无险，下次注意提示。"),"#7dff9a");
+    if(hz.handled>def.dur*0.45){S.score+=350;S.mood=clamp(S.mood+5,0,100);banner("✓ 成功处置："+def.name+" +350 分","#7dff9a");}
+    S.activeHaz=null;S.wind=0;S.throttleCap=1;
+  }
+}
+
+/* ---------------- 飞行物理 ---------------- */
+function phaseName(){
+  if(!S.airborne)return "起飞滑跑 TAKEOFF";
+  if(S.prog<0.10)return "爬升离场 CLIMB";
+  if(S.prog<0.78)return "巡航 CRUISE";
+  if(S.prog<0.93)return "下降进近 DESCENT";
+  return "最后进近 FINAL APPROACH";
+}
+function crash(reason){
+  if(state!=="flying")return;
+  S.crashReason=reason;state="crash";shakeT=1.4;flashT=0.4;
+  log("黑匣子","飞行终止："+reason,"#ff5a4e");
+  beep(90,.9,"sawtooth",.25);thunderSound();
+}
+function land(){
+  S.landed=true;S.touchdownVS=S.vs;state="debrief";
+  const centerBonus=Math.max(0,600-Math.abs(S.x)*6);
+  const smoothBonus=S.vs>-350?900:S.vs>-650?500:150;
+  const fuelBonus=Math.round(S.fuel*14),hullBonus=Math.round(S.hull*16);
+  const moodBonus=Math.round(S.mood*9),ringBonus=S.ringHit*220;
+  S.score+=centerBonus+smoothBonus+fuelBonus+hullBonus+moodBonus;
+  S.breakdown={ring:ringBonus,center:Math.round(centerBonus),smooth:smoothBonus,
+               fuel:fuelBonus,hull:hullBonus,mood:moodBonus};
+  S.grade=S.score>=17500?"S · 王牌机长":S.score>=13500?"A · 优秀机长":
+          S.score>=9500?"B · 稳健机长":S.score>=6000?"C · 惊险过关":"D · 勉强落地";
+  log("塔台",route.to+" 塔台：欢迎落地，"+route.pax+" 名乘客平安抵达。","#7dff9a");
+  beep(660,.18,"sine",.14);setTimeout(()=>beep(880,.18,"sine",.14),190);
+  setTimeout(()=>beep(1320,.3,"sine",.14),390);
+}
+function update(dt){
+  if(state!=="flying")return;
+  if(shotMode){S.t+=dt;return;}   /* 截图场景定格构图，动画仍由 timeNow 驱动 */
+  S.t+=dt;
+  if(S.msgT>0)S.msgT-=dt;
+  /* --- 操纵输入 --- */
+  let pitchIn=0,rollIn=0;
+  if(keys["arrowup"]||keys["w"])pitchIn+=1;      // 上 = 拉杆爬升
+  if(keys["arrowdown"]||keys["s"])pitchIn-=1;
+  if(keys["arrowleft"]||keys["a"])rollIn-=1;
+  if(keys["arrowright"]||keys["d"])rollIn+=1;
+  if(mouse.steer){
+    rollIn+=clamp((mouse.x-W/2)/260,-1,1);
+    pitchIn+=clamp((H*0.42-mouse.y)/190,-1,1);
+  }
+  if(keys["shift"]||keys["="]||keys["+"])S.throttle=clamp(S.throttle+dt*0.55,0,1);
+  if(keys["control"]||keys["-"]||keys["_"])S.throttle=clamp(S.throttle-dt*0.55,0,1);
+  const braking=!!keys[" "];
+  const cap=S.throttleCap===undefined?1:S.throttleCap;
+  const effThrottle=Math.min(S.throttle,cap);
+
+  S.pitch=clamp(S.pitch+pitchIn*10*dt,-13,17);
+  if(!pitchIn)S.pitch=lerp(S.pitch,S.airborne?0.6:0,dt*0.7);
+  S.roll=clamp(S.roll+rollIn*46*dt,-52,52);
+  if(!rollIn)S.roll=lerp(S.roll,0,dt*1.15);
+
+  /* --- 速度：油门目标速度 - 爬升/阻力 --- */
+  let target=effThrottle*345;
+  if(S.gear&&S.airborne)target-=14;
+  target-=S.flaps*11;
+  if(braking)target-=S.airborne?42:150;
+  target-=Math.max(0,S.pitch)*4.2;
+  target+=Math.max(0,-S.pitch)*5.5;
+  if(S.fuel<=0)target=0;
+  const speedDiff=clamp(target,0,360)-S.speed;
+  const accelRate=!S.airborne?30:(speedDiff>0?13:7);   /* 节/秒，线性加减速 */
+  S.speed+=clamp(speedDiff,-accelRate*dt,accelRate*dt);
+  S.speed=clamp(S.speed,0,372);
+  S.topSpeed=Math.max(S.topSpeed,S.speed);
+
+  /* --- 航向与横向偏移 --- */
+  if(S.airborne)S.heading=(S.heading+Math.sin(rad(S.roll))*21*dt+360)%360;
+  const dev=rad(angDiff(S.heading,route.bearing));
+  const groundSpeed=S.speed*0.514;                       // 节 → 米/秒
+  const totalM=route.dist*1852;
+  if(S.airborne||S.speed>4){
+    S.prog+=Math.cos(dev)*groundSpeed*dt/totalM;
+    S.x+=Math.sin(dev)*groundSpeed*dt;
+    S.distFlown+=groundSpeed*dt/1852;
+  }
+  S.x=clamp(S.x,-5200,5200);
+
+  /* --- 垂直速度与高度 --- */
+  const stallSpeed=108+(S.activeHaz&&S.activeHaz.type==="icing"?34:0)-S.flaps*10;
+  S.stall=S.airborne&&S.speed<stallSpeed;
+  if(!S.airborne){
+    S.vs=0;S.alt=0;
+    if(S.speed>132&&S.pitch>4.5){
+      S.airborne=true;S.alt=14;S.vs=780;
+      banner("离地！正上升率，收起落架按 G","#7dff9a");
+      log("副驾","V1…抬轮！正上升，高度 "+fmt(S.alt)+" 英尺。","#7dff9a");
+      S.score+=300;
+    }else if(S.prog>0.035&&S.speed>60){
+      crash("冲出跑道尽头，撞上进近灯光带。起飞前要全油门并及时抬轮。");
+      return;
+    }
+  }else{
+    let vsTarget=Math.sin(rad(S.pitch))*S.speed*74;
+    vsTarget+=(effThrottle-0.52)*520;
+    if(S.speed<155)vsTarget-=(155-S.speed)*9;   /* 低速升力不足，拉平后自然下沉接地 */
+    if(S.stall)vsTarget-=1900;
+    if(braking)vsTarget-=420;
+    S.vs=lerp(S.vs,clamp(vsTarget,-3400,3200),Math.min(1,dt*1.7));
+    S.alt+=S.vs*dt/60;
+    S.maxAlt=Math.max(S.maxAlt,S.alt);
+    if(S.alt>9800){S.alt=9800;S.vs=Math.min(S.vs,0);}
+  }
+
+  /* --- 燃油 / 乘客 / 机体 --- */
+  if(S.airborne||S.throttle>0.05)
+    S.fuel=clamp(S.fuel-dt*(0.028+effThrottle*0.052),0,100);
+  if(S.fuel<=0&&S.airborne&&!S.warnLights.fuelOut){
+    S.warnLights.fuelOut=true;banner("⛽ 燃油耗尽！滑翔迫降，找平地或跑道","#ff5a4e");
+    log("警告","双发停车，靠滑翔。保持 170 节最佳滑翔速度。","#ff9d8a");
+  }
+  const comfort=100-Math.abs(S.roll)*0.7-Math.abs(S.vs)/95-(S.activeHaz?14:0);
+  S.mood=clamp(S.mood+(comfort>S.mood?dt*1.6:-dt*1.15),4,100);
+  S.hull=clamp(S.hull,0,100);
+  if(S.hull<=0){crash("机体完整度归零，空中解体。危险处置太慢了。");return;}
+
+  updateHazard(dt);
+  S.phase=phaseName();
+
+  /* --- 检查环判定 --- */
+  for(const ring of S.rings){
+    if(ring.state!=="wait")continue;
+    if(S.prog>=ring.t){
+      const dx=S.x-ring.x,da=S.alt-ring.alt;
+      if(Math.sqrt(dx*dx+da*da*0.55)<ring.r){
+        ring.state="hit";S.ringHit++;S.score+=220;
+        banner("◎ 检查环 "+S.ringHit+"/"+RINGS_PER_ROUTE+" 命中 +220","#7dff9a");
+        beep(1046,.12,"sine",.11);
+        if(S.ringHit%16===0)log("机长","已命中 "+S.ringHit+" 个检查环，航线保持完美。","#7dff9a");
+      }else{
+        ring.state="miss";S.ringMiss++;
+        banner("◎ 检查环错过（"+S.ringMiss+"）— 对准金色环心","#ffb37e");
+        beep(330,.14,"square",.07);
+      }
+    }
+  }
+
+  /* --- 落地 / 撞地 / 复飞判定 --- */
+  const ground=terrainAlt(S.prog,S.x);
+  const nearDest=S.prog>0.972&&S.prog<1.012&&Math.abs(S.x)<95;
+  if(S.airborne&&S.alt<=Math.max(2,ground)){
+    if(nearDest&&S.prog>0.985){
+      if(!S.gear){crash("忘放起落架！机腹擦地起火，跑道上留下一串火花。");return;}
+      if(S.speed>196){crash("接地速度 "+fmt(S.speed)+" 节太快，冲出跑道撞上围栏。");return;}
+      if(S.vs<-1250){crash("重着陆！下降率 "+fmt(-S.vs)+" 英尺/分，起落架折断。");return;}
+      S.alt=0;land();return;
+    }
+    if(S.prog<0.02&&Math.abs(S.x)<95&&S.vs>-700){
+      S.airborne=false;S.alt=0;S.vs=0;S.pitch=0;
+      banner("又落回出发跑道 — 加大油门重新抬轮","#ffb37e");return;
+    }
+    crash(S.stall?"失速坠毁：速度太低、迎角过大，飞机像石头一样掉下去。":
+          "撞上地形（地表高度 "+fmt(ground)+" 英尺）。注意高度表与地形警告。");
+    return;
+  }
+  if(S.prog>=1.012&&S.airborne){
+    if(S.alt>650){
+      S.goArounds++;S.prog=0.915;S.x*=0.35;S.score=Math.max(0,S.score-600);
+      banner("复飞 GO AROUND：错过跑道，重新进近 -600 分","#ffb37e");
+      log("塔台","复飞批准。重新对准跑道，注意速度与起落架。","#ffb37e");
+    }else{
+      crash("飞越目的地后低空撞上机场外建筑群。最后进近要早对准、早减速。");return;
+    }
+  }
+  if(S.prog<-0.01)S.prog=-0.01;
+
+  /* --- 警告灯与检查单提示 --- */
+  S.warnLights={
+    stall:S.stall, gear:S.prog>0.90&&!S.gear&&S.airborne,
+    fuel:S.fuel<22, hull:S.hull<45,
+    terrain:S.airborne&&S.alt-ground<520&&S.prog>0.04&&S.prog<0.965,
+    speed:S.prog>0.93&&S.speed>205, engine:!!(S.activeHaz&&S.activeHaz.type==="engine"),
+    ice:!!(S.activeHaz&&S.activeHaz.type==="icing")
+  };
+  if(S.warnLights.terrain&&Math.random()<dt*0.8)beep(740,.1,"square",.06);
+  if(S.stall&&Math.random()<dt*1.4)beep(520,.12,"square",.09);
+  S.checklistMsg=
+    !S.airborne?"检查单：全油门 Shift → 132 节拉杆 ↑":
+    S.prog<0.08&&S.gear?"检查单：按 G 收起落架，爬升到金色环":
+    S.prog>0.86&&!S.gear?"检查单：按 G 放起落架！":
+    S.prog>0.86&&S.flaps<2?"检查单：按 F 放襟翼到着陆位，减速到 160 节":
+    S.prog>0.93?"检查单：对准跑道中心线，下降率 < 800":
+    S.activeHaz?"处置："+HAZARDS[S.activeHaz.type].tip:
+    "检查单：穿金色环 · 保持高度 · 看油量";
+  updateAudio();
+}
+
+/* ---------------- 渲染工具 ---------------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function panel(x,y,w,h,alpha){ctx.fillStyle="rgba(8,16,30,"+(alpha===undefined?0.66:alpha)+")";
+  rr(x,y,w,h,9);ctx.fill();ctx.strokeStyle="rgba(140,190,255,.38)";ctx.lineWidth=1;ctx.stroke();}
+function text(str,x,y,size,color,align,weight){
+  ctx.fillStyle=color||"#fff";ctx.font=(weight||"600")+" "+size+"px 'Segoe UI','Microsoft YaHei',sans-serif";
+  ctx.textAlign=align||"left";ctx.textBaseline="middle";ctx.fillText(str,x,y);}
+function mono(str,x,y,size,color,align){
+  ctx.fillStyle=color||"#bff3ff";ctx.font="700 "+size+"px 'Consolas','SF Mono',monospace";
+  ctx.textAlign=align||"left";ctx.textBaseline="middle";ctx.fillText(str,x,y);}
+function skyColors(){
+  const tod=route.tod, fog=S&&S.activeHaz&&S.activeHaz.type==="fog";
+  const storm=S&&S.activeHaz&&(S.activeHaz.type==="storm"||S.activeHaz.type==="hail");
+  if(fog)return["#9aa7b4","#c3ccd4","#d8dee3"];
+  if(storm)return["#2c3a52","#46586e","#6d7f92"];
+  if(tod<0.22)return["#35507e","#e8906d","#ffd9a0"];          // 黎明
+  if(tod>0.82)return["#2d2a5e","#c65d7b","#ffb36b"];          // 黄昏
+  if(tod>0.66)return["#3a6db0","#8fc3e8","#ffe3b3"];          // 下午
+  return["#2f7fd0","#79b5e8","#cfeaff"];                      // 正午
+}
+function horizonY(){return H*0.415-S.pitch*5.2+clamp(S.alt,0,8000)*0.004;}
+
+/* 世界坐标 → 屏幕：aheadM 前方米, lateralM 横向米(相对飞机), altFt 高度英尺 */
+function project(aheadM,lateralM,altFt){
+  const f=880, z=Math.max(18,aheadM);
+  const devShift=angDiff(S.heading,route.bearing)*-9;
+  return {x:W/2+devShift+(lateralM-S.x*0)*f/z,
+          y:horizonY()+(S.alt-altFt)*0.3048*f/z, s:f/z, z:z};
+}
+function aheadOf(t){return (t-S.prog)*route.dist*1852;}
+
+function drawSky(){
+  const cols=skyColors(),hz=horizonY();
+  const g=ctx.createLinearGradient(0,0,0,hz+80);
+  g.addColorStop(0,cols[0]);g.addColorStop(0.72,cols[1]);g.addColorStop(1,cols[2]);
+  ctx.fillStyle=g;ctx.fillRect(-260,-260,W+520,hz+340);
+  /* 太阳：位置随航向与时刻漂移 */
+  const sunX=W/2+angDiff(route.bearing+route.tod*140-70,S.heading)*-7;
+  const sunY=hz-120-Math.sin(route.tod*Math.PI)*190;
+  if(!(S.activeHaz&&(S.activeHaz.type==="fog"||S.activeHaz.type==="storm"))){
+    const sg=ctx.createRadialGradient(sunX,sunY,4,sunX,sunY,120);
+    sg.addColorStop(0,"rgba(255,246,200,.95)");sg.addColorStop(0.25,"rgba(255,220,140,.55)");
+    sg.addColorStop(1,"rgba(255,220,140,0)");
+    ctx.fillStyle=sg;ctx.beginPath();ctx.arc(sunX,sunY,120,0,TAU);ctx.fill();
+    ctx.fillStyle="#fff6d8";ctx.beginPath();ctx.arc(sunX,sunY,26,0,TAU);ctx.fill();
+  }
+  /* 远山剪影两层 */
+  for(let layer=0;layer<2;layer++){
+    ctx.fillStyle=layer===0?"rgba(70,95,140,.55)":"rgba(52,84,74,.72)";
+    if(route.biome==="desert")ctx.fillStyle=layer===0?"rgba(196,150,96,.6)":"rgba(170,120,70,.8)";
+    ctx.beginPath();ctx.moveTo(-260,hz+4);
+    const amp=(route.biome==="mountain"?150:64)-layer*26;
+    for(let x=-260;x<=W+260;x+=46){
+      const n=hash2(Math.floor((x+S.prog*9000)/46)+layer*57,route.seed);
+      ctx.lineTo(x,hz-amp*(0.35+n));
+    }
+    ctx.lineTo(W+260,hz+4);ctx.closePath();ctx.fill();
+  }
+}
+function groundPalette(cellX,cellZ){
+  const h=hash2(cellX,cellZ);
+  const t=S.prog+cellZ*0.00085, wx=cellX*260;
+  if(Math.abs(wx-riverX(t))<210)return h<0.5?"#2e7fc4":"#3590d4";        // 河流
+  if(Math.abs(wx-roadX(t))<75)return "#5b6068";                           // 公路
+  if((route.biome==="coast"||route.biome==="lake")&&wx>1900+Math.sin(t*13)*500)
+    return h<0.5?"#2b86c9":"#3aa0d8";                                     // 海/湖
+  if(route.biome==="desert")return["#e3bd7d","#dcb26e","#eccd94","#d3a75e"][Math.floor(h*4)];
+  if(route.biome==="forest")return["#2e6b3e","#35784a","#2a5f38","#3f8a54"][Math.floor(h*4)];
+  if(route.biome==="mountain")return["#6d7f66","#7d8f70","#5f7263","#8a9a7c"][Math.floor(h*4)];
+  return["#7fae4c","#93bc58","#c9b96a","#6da244","#a8c46a","#d8c987"][Math.floor(h*6)]; // 田野
+}
+function drawGround(){
+  const hz=horizonY(),bottom=H-118;
+  const rows=36;
+  for(let i=rows-1;i>=0;i--){
+    const zNear=55*Math.pow(1.205,i), zFar=55*Math.pow(1.205,i+1);
+    const yNear=hz+(S.alt*0.3048+26)*880/zNear;
+    const yFar=hz+(S.alt*0.3048+26)*880/zFar;
+    if(yFar>bottom+60)continue;
+    const cellZ=Math.floor((S.prog*route.dist*1852+zNear)/260);
+    const devShift=angDiff(S.heading,route.bearing)*-9;
+    for(let cx=-17;cx<=17;cx++){
+      const wx=cx*260+Math.round(S.x/260)*260;
+      const x1=W/2+devShift+(wx-S.x)*880/zNear, x2=W/2+devShift+(wx+260-S.x)*880/zNear;
+      const x3=W/2+devShift+(wx+260-S.x)*880/zFar, x4=W/2+devShift+(wx-S.x)*880/zFar;
+      if(x2<-80||x1>W+80)continue;
+      ctx.fillStyle=groundPalette(Math.round(wx/260),cellZ);
+      ctx.beginPath();ctx.moveTo(x1,yNear+1);ctx.lineTo(x2,yNear+1);
+      ctx.lineTo(x3,yFar-1);ctx.lineTo(x4,yFar-1);ctx.closePath();ctx.fill();
+    }
+  }
+  /* 河流高光与公路车流光点 */
+  ctx.save();ctx.globalAlpha=0.5;
+  for(let i=0;i<26;i++){
+    const z=180+i*360,t=S.prog+z/(route.dist*1852);
+    const p=project(z,riverX(t),terrainAlt(t,riverX(t)));
+    if(p.y<hz||p.y>bottom)continue;
+    ctx.fillStyle="#bfe9ff";ctx.fillRect(p.x-14*p.s,p.y,28*p.s,2.2);
+    const q=project(z+140,roadX(t),terrainAlt(t,roadX(t)));
+    ctx.fillStyle=i%2?"#ffd9a0":"#ff8a7a";ctx.fillRect(q.x,q.y,3.4,2.4);
+  }
+  ctx.restore();
+}
+function drawScenery(){
+  const items=[];
+  for(const o of S.scenery){
+    const ahead=aheadOf(o.t);
+    if(ahead<70||ahead>12500)continue;
+    if(Math.abs(o.x-S.x)>5600)continue;
+    items.push({o:o,ahead:ahead});
+  }
+  items.sort((a,b)=>b.ahead-a.ahead);
+  for(const it of items){
+    const o=it.o,p=project(it.ahead,o.x,terrainAlt(o.t,o.x));
+    if(p.y<horizonY()-6||p.y>H-100)continue;
+    const s=clamp(p.s,0.02,2.4)*o.s*1.65;
+    if(o.kind==="tree"){
+      ctx.fillStyle="#5d4226";ctx.fillRect(p.x-1.6*s,p.y-9*s,3.2*s,9*s);
+      ctx.fillStyle=o.hue<0.5?"#2c6e3c":"#3b8a4c";
+      ctx.beginPath();ctx.moveTo(p.x,p.y-34*s);ctx.lineTo(p.x-11*s,p.y-7*s);
+      ctx.lineTo(p.x+11*s,p.y-7*s);ctx.closePath();ctx.fill();
+    }else if(o.kind==="house"||o.kind==="barn"){
+      const w=26*s,h=15*s;
+      ctx.fillStyle=o.kind==="barn"?"#a84a3c":(o.hue<0.5?"#e8ddc8":"#d8c8b0");
+      ctx.fillRect(p.x-w/2,p.y-h,w,h);
+      ctx.fillStyle=o.hue<0.5?"#8a4a34":"#5d6b7a";
+      ctx.beginPath();ctx.moveTo(p.x-w/2-3*s,p.y-h);ctx.lineTo(p.x,p.y-h-11*s);
+      ctx.lineTo(p.x+w/2+3*s,p.y-h);ctx.closePath();ctx.fill();
+      ctx.fillStyle="#ffe9a8";ctx.fillRect(p.x-3*s,p.y-h+5*s,6*s,6*s);
+    }else if(o.kind==="building"){
+      const w=30*s,h=(46+o.hue*80)*s;
+      ctx.fillStyle=["#8fa3b8","#a8b6c4","#7d92a8","#c0b49a"][Math.floor(o.hue*4)];
+      ctx.fillRect(p.x-w/2,p.y-h,w,h);
+      ctx.fillStyle="rgba(255,236,170,.9)";
+      for(let wy=0;wy<Math.floor(h/(9*s));wy++)for(let wx=0;wx<3;wx++)
+        if(hash2(Math.floor(o.t*9999)+wx,wy)>0.42)
+          ctx.fillRect(p.x-w/2+4*s+wx*9*s,p.y-h+5*s+wy*9*s,5*s,5*s);
+    }else if(o.kind==="tower"){
+      ctx.strokeStyle="#6b7a8a";ctx.lineWidth=Math.max(1,2.4*s);
+      ctx.beginPath();ctx.moveTo(p.x-9*s,p.y);ctx.lineTo(p.x,p.y-72*s);
+      ctx.lineTo(p.x+9*s,p.y);ctx.moveTo(p.x-6*s,p.y-26*s);ctx.lineTo(p.x+6*s,p.y-26*s);
+      ctx.moveTo(p.x-4*s,p.y-48*s);ctx.lineTo(p.x+4*s,p.y-48*s);ctx.stroke();
+      if(Math.sin(timeNow*3+o.hue*9)>0){ctx.fillStyle="#ff4a3c";
+        ctx.beginPath();ctx.arc(p.x,p.y-74*s,3.2*s,0,TAU);ctx.fill();}
+    }else if(o.kind==="windmill"){
+      ctx.fillStyle="#e8edf2";ctx.fillRect(p.x-2*s,p.y-52*s,4*s,52*s);
+      ctx.strokeStyle="#f4f8fc";ctx.lineWidth=Math.max(1,3*s);
+      for(let b=0;b<3;b++){const a=timeNow*1.6+b*TAU/3+o.hue*6;
+        ctx.beginPath();ctx.moveTo(p.x,p.y-52*s);
+        ctx.lineTo(p.x+Math.cos(a)*30*s,p.y-52*s+Math.sin(a)*30*s);ctx.stroke();}
+    }else if(o.kind==="lighthouse"){
+      ctx.fillStyle="#f2f2f2";ctx.fillRect(p.x-6*s,p.y-54*s,12*s,54*s);
+      ctx.fillStyle="#d84a3c";ctx.fillRect(p.x-6*s,p.y-42*s,12*s,10*s);
+      ctx.fillRect(p.x-6*s,p.y-22*s,12*s,10*s);
+      ctx.fillStyle="rgba(255,240,170,.85)";
+      ctx.beginPath();ctx.arc(p.x,p.y-58*s,5*s,0,TAU);ctx.fill();
+    }else if(o.kind==="boat"){
+      ctx.fillStyle="#7a4a30";ctx.beginPath();
+      ctx.moveTo(p.x-18*s,p.y);ctx.lineTo(p.x+18*s,p.y);ctx.lineTo(p.x+11*s,p.y+7*s);
+      ctx.lineTo(p.x-11*s,p.y+7*s);ctx.closePath();ctx.fill();
+      ctx.fillStyle="#ffffff";ctx.beginPath();ctx.moveTo(p.x,p.y-30*s);
+      ctx.lineTo(p.x,p.y-2*s);ctx.lineTo(p.x+15*s,p.y-2*s);ctx.closePath();ctx.fill();
+    }else{ /* silo */
+      ctx.fillStyle="#c8ccd2";ctx.fillRect(p.x-7*s,p.y-38*s,14*s,38*s);
+      ctx.fillStyle="#9aa2ac";ctx.beginPath();ctx.arc(p.x,p.y-38*s,7*s,Math.PI,0);ctx.fill();
+    }
+  }
+}
+function drawClouds(){
+  const stormy=S.activeHaz&&(S.activeHaz.type==="storm"||S.activeHaz.type==="hail"||S.activeHaz.type==="turb");
+  const list=[];
+  for(const c of S.clouds){
+    const ahead=aheadOf(c.t);
+    if(ahead<120||ahead>13000)continue;
+    list.push({c:c,ahead:ahead});
+  }
+  list.sort((a,b)=>b.ahead-a.ahead);
+  for(const it of list){
+    const c=it.c,p=project(it.ahead,c.x,c.alt);
+    if(p.y<-90||p.y>H-90)continue;
+    const s=clamp(p.s,0.03,1.6)*c.s;
+    const dark=stormy?0.75:c.dark*0.35;
+    ctx.fillStyle="rgba("+Math.round(255-dark*150)+","+Math.round(255-dark*145)+","+
+                  Math.round(255-dark*130)+",.88)";
+    for(let k=0;k<5;k++){
+      const ox=(k-2)*34*s,oy=Math.sin(k*2.1+c.t*40)*7*s,r=(30-Math.abs(k-2)*6)*s;
+      ctx.beginPath();ctx.ellipse(p.x+ox,p.y+oy,r*1.5,r*0.62,0,0,TAU);ctx.fill();
+    }
+    if(stormy&&c.dark>0.72){ /* 雷暴云底雨幡 */
+      ctx.fillStyle="rgba(90,110,140,.30)";
+      ctx.fillRect(p.x-52*s,p.y+8*s,104*s,86*s);
+    }
+  }
+}
+function drawRunway(atT,isDest){
+  const centerAhead=aheadOf(atT);
+  if(centerAhead<-2600||centerAhead>15000)return;
+  const halfLen=1500,halfWid=46;
+  const corners=[
+    project(centerAhead-halfLen,-halfWid,0),project(centerAhead-halfLen,halfWid,0),
+    project(centerAhead+halfLen,halfWid,0),project(centerAhead+halfLen,-halfWid,0)];
+  /* 道肩与沥青 */
+  ctx.fillStyle="#4a4f57";ctx.beginPath();
+  corners.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+  ctx.closePath();ctx.fill();
+  ctx.strokeStyle="#e8edf2";ctx.lineWidth=2;ctx.stroke();
+  /* 中心线虚线 + 接地带 + 入口斑马线 */
+  for(let d=-halfLen+90;d<halfLen-60;d+=190){
+    const a=project(centerAhead+d,-2.4,0),b=project(centerAhead+d+95,-2.4,0);
+    const c=project(centerAhead+d+95,2.4,0),e=project(centerAhead+d,2.4,0);
+    ctx.fillStyle="#f5f7fa";ctx.beginPath();
+    ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.lineTo(c.x,c.y);ctx.lineTo(e.x,e.y);
+    ctx.closePath();ctx.fill();
+  }
+  for(let i=-3;i<=3;i++){
+    if(!i)continue;
+    const a=project(centerAhead-halfLen+40,i*11-2.6,0),b=project(centerAhead-halfLen+250,i*11-2.6,0);
+    const c=project(centerAhead-halfLen+250,i*11+2.6,0),e=project(centerAhead-halfLen+40,i*11+2.6,0);
+    ctx.fillStyle="#ffffff";ctx.beginPath();
+    ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.lineTo(c.x,c.y);ctx.lineTo(e.x,e.y);
+    ctx.closePath();ctx.fill();
+  }
+  /* 跑道边灯 + 进近灯 + PAPI */
+  for(let d=-halfLen;d<=halfLen;d+=210){
+    for(const side of[-1,1]){
+      const p=project(centerAhead+d,side*(halfWid+7),0);
+      if(p.y<horizonY()-4||p.y>H)continue;
+      ctx.fillStyle="#ffe98a";ctx.beginPath();
+      ctx.arc(p.x,p.y,clamp(3.4*p.s,1.2,5),0,TAU);ctx.fill();
+    }
+  }
+  for(let i=1;i<=7;i++){
+    const p=project(centerAhead-halfLen-i*150,0,0);
+    if(p.y<horizonY()-4)continue;
+    ctx.fillStyle=Math.sin(timeNow*6-i)>0?"#ffffff":"#ffd23f";
+    ctx.beginPath();ctx.arc(p.x,p.y,clamp(4*p.s,1.4,6),0,TAU);ctx.fill();
+  }
+  const papiBase=project(centerAhead-halfLen+330,-halfWid-26,0);
+  if(papiBase.y>horizonY()){
+    const glide=S.alt/Math.max(60,centerAhead-halfLen);
+    for(let i=0;i<4;i++){
+      ctx.fillStyle=(glide>0.055-(i-1.5)*0.012)?"#ffffff":"#ff4a3c";
+      ctx.beginPath();ctx.arc(papiBase.x+i*11*clamp(papiBase.s,.3,1.4),papiBase.y,
+        clamp(4.4*papiBase.s,1.6,6),0,TAU);ctx.fill();
+    }
+  }
+  /* 跑道编号 */
+  const numP=project(centerAhead-halfLen+430,0,0);
+  if(numP.y>horizonY()+8&&numP.y<H-130){
+    ctx.save();ctx.translate(numP.x,numP.y);
+    ctx.scale(1,0.42);text(pad(route.bearing/10,2),0,0,clamp(64*numP.s,10,64),
+      "rgba(255,255,255,.92)","center","800");ctx.restore();
+  }
+  /* 航站楼 / 塔台 / 停机坪飞机（机场建筑群） */
+  const term=project(centerAhead-500,-halfWid-330,0);
+  if(term.y>horizonY()&&term.y<H-90){
+    const s=clamp(term.s,0.03,1.5);
+    ctx.fillStyle="#aebfd2";ctx.fillRect(term.x-120*s,term.y-44*s,240*s,44*s);
+    ctx.fillStyle="#7d92a8";ctx.fillRect(term.x-132*s,term.y-54*s,264*s,12*s);
+    ctx.fillStyle="#ffe9a8";
+    for(let i=0;i<12;i++)ctx.fillRect(term.x-108*s+i*19*s,term.y-34*s,12*s,16*s);
+    ctx.fillStyle="#8fa3b8";ctx.fillRect(term.x+150*s,term.y-118*s,17*s,118*s);
+    ctx.fillStyle="#2c4a6e";ctx.fillRect(term.x+138*s,term.y-140*s,42*s,26*s);
+    ctx.fillStyle="#bfe9ff";ctx.fillRect(term.x+143*s,term.y-135*s,32*s,15*s);
+    if(Math.sin(timeNow*2.6)>0){ctx.fillStyle="#7dff9a";
+      ctx.beginPath();ctx.arc(term.x+159*s,term.y-146*s,4*s,0,TAU);ctx.fill();}
+    for(let i=0;i<3;i++){ /* 停着的飞机 */
+      const px=term.x-190*s+i*86*s,py=term.y+16*s;
+      ctx.fillStyle="#eef3f8";ctx.beginPath();ctx.ellipse(px,py,30*s,7*s,0,0,TAU);ctx.fill();
+      ctx.fillStyle="#3a7bd5";ctx.beginPath();
+      ctx.moveTo(px-26*s,py-4*s);ctx.lineTo(px-38*s,py-24*s);ctx.lineTo(px-24*s,py-24*s);
+      ctx.lineTo(px-14*s,py-4*s);ctx.closePath();ctx.fill();
+      ctx.fillStyle="#c8d6e4";ctx.beginPath();
+      ctx.moveTo(px-4*s,py+2*s);ctx.lineTo(px+16*s,py+16*s);ctx.lineTo(px+24*s,py+16*s);
+      ctx.lineTo(px+8*s,py+2*s);ctx.closePath();ctx.fill();
+    }
+  }
+  if(isDest&&centerAhead>0&&centerAhead<12000){
+    const p=project(centerAhead,0,260);
+    text("▼ "+route.to+"  "+fmt(centerAhead/1852,1)+" 海里",p.x,Math.max(96,p.y-30),
+      17,"#7dff9a","center","800");
+  }
+}
+function drawRings(){
+  const list=[];
+  for(const ring of S.rings){
+    if(ring.state!=="wait")continue;
+    const ahead=aheadOf(ring.t);
+    if(ahead<-300||ahead>12500)continue;
+    list.push({ring:ring,ahead:ahead});
+  }
+  list.sort((a,b)=>b.ahead-a.ahead);
+  const nextAhead=Math.min.apply(null,list.filter(it=>it.ahead>0).map(it=>it.ahead).concat([1e9]));
+  for(const it of list){
+    const ring=it.ring,p=project(it.ahead,ring.x,ring.alt);
+    if(p.y<-140||p.y>H)continue;
+    const isNext=it.ahead===nextAhead;
+    const r=clamp(ring.r*p.s,4,300);
+    const pulse=isNext?1+Math.sin(timeNow*5)*0.045:1;
+    ctx.save();
+    ctx.strokeStyle=isNext?"#ffd23f":"rgba(110,225,255,.85)";
+    ctx.lineWidth=clamp(r*0.085,2,15);
+    ctx.shadowColor=isNext?"#ffd23f":"#35c4ff";ctx.shadowBlur=isNext?22:10;
+    ctx.beginPath();ctx.arc(p.x,p.y,r*pulse,0,TAU);ctx.stroke();
+    ctx.shadowBlur=0;
+    ctx.strokeStyle=isNext?"rgba(255,244,190,.95)":"rgba(210,245,255,.7)";
+    ctx.lineWidth=clamp(r*0.03,1,5);
+    ctx.beginPath();ctx.arc(p.x,p.y,r*0.86*pulse,0,TAU);ctx.stroke();
+    /* 环上四颗导引灯 */
+    for(let k=0;k<4;k++){
+      const a=k*Math.PI/2+timeNow*(isNext?1.4:0.4);
+      ctx.fillStyle=isNext?"#fff3b0":"#bff3ff";
+      ctx.beginPath();ctx.arc(p.x+Math.cos(a)*r*pulse,p.y+Math.sin(a)*r*pulse,
+        clamp(r*0.055,1.6,7),0,TAU);ctx.fill();
+    }
+    if(r>34)text("◎ "+(S.rings.indexOf(ring)+1),p.x,p.y-r-14,15,
+      isNext?"#ffd23f":"#bff3ff","center","800");
+    ctx.restore();
+  }
+}
+function drawBirdsAndTraffic(){
+  const hz=S.activeHaz;
+  if(hz&&hz.type==="birds"){
+    for(let i=0;i<17;i++){
+      const row=Math.floor(i/2),side=i%2?1:-1;
+      const bx=W/2+Math.sin(timeNow*0.9)*130+side*row*30;
+      const by=H*0.34+row*17+Math.sin(timeNow*6+i)*4;
+      const flap=Math.sin(timeNow*13+i*1.7)*7;
+      ctx.strokeStyle="#26313f";ctx.lineWidth=2.6;ctx.beginPath();
+      ctx.moveTo(bx-13,by-flap);ctx.quadraticCurveTo(bx-4,by+3,bx,by);
+      ctx.quadraticCurveTo(bx+4,by+3,bx+13,by-flap);ctx.stroke();
+    }
+  }
+  /* 远处偶遇的客机，带尾迹 */
+  const tt=(S.t%47)/47;
+  if(tt<0.5&&S.airborne){
+    const px=W*0.16+tt*W*1.25,py=H*0.20+Math.sin(tt*9)*16;
+    ctx.strokeStyle="rgba(255,255,255,.55)";ctx.lineWidth=3;ctx.beginPath();
+    ctx.moveTo(px-150,py+7);ctx.lineTo(px-16,py+2);ctx.stroke();
+    ctx.fillStyle="#eef3f8";ctx.beginPath();ctx.ellipse(px,py,21,5,0,0,TAU);ctx.fill();
+    ctx.fillStyle="#3a7bd5";ctx.beginPath();
+    ctx.moveTo(px-18,py-2);ctx.lineTo(px-27,py-15);ctx.lineTo(px-17,py-15);
+    ctx.lineTo(px-10,py-2);ctx.closePath();ctx.fill();
+  }
+}
+function drawWeatherFX(){
+  const hz=S.activeHaz,type=hz?hz.type:null;
+  if(type==="storm"||type==="hail"){
+    ctx.strokeStyle=type==="storm"?"rgba(190,220,255,.55)":"rgba(230,245,255,.8)";
+    ctx.lineWidth=type==="storm"?1.6:2.6;ctx.beginPath();
+    const n=type==="storm"?230:170;
+    for(let i=0;i<n;i++){
+      const x=(hash2(i,Math.floor(timeNow*22))* (W+240))-120;
+      const y=hash2(i+500,Math.floor(timeNow*22))*H;
+      if(type==="storm"){ctx.moveTo(x,y);ctx.lineTo(x-9,y+30);}
+      else{ctx.moveTo(x,y);ctx.lineTo(x-3,y+9);}
+    }
+    ctx.stroke();
+  }
+  if(type==="fog"){
+    const g=ctx.createLinearGradient(0,60,0,H-120);
+    g.addColorStop(0,"rgba(205,215,224,.42)");g.addColorStop(0.55,"rgba(205,215,224,.78)");
+    g.addColorStop(1,"rgba(205,215,224,.30)");
+    ctx.fillStyle=g;ctx.fillRect(0,0,W,H-110);
+  }
+  if(type==="icing"){
+    ctx.save();
+    for(const corner of[[0,0],[W,0],[0,H-150],[W,H-150]]){
+      const g=ctx.createRadialGradient(corner[0],corner[1],10,corner[0],corner[1],330);
+      g.addColorStop(0,"rgba(220,242,255,.88)");g.addColorStop(1,"rgba(220,242,255,0)");
+      ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+    }
+    ctx.strokeStyle="rgba(255,255,255,.75)";ctx.lineWidth=1.4;
+    for(let i=0;i<42;i++){
+      const x=hash2(i,7)*W,y=hash2(i,13)*(H-170);
+      if(Math.abs(x-W/2)<300&&y>120&&y<430)continue;
+      ctx.beginPath();ctx.moveTo(x-9,y);ctx.lineTo(x+9,y);
+      ctx.moveTo(x,y-9);ctx.lineTo(x,y+9);
+      ctx.moveTo(x-6,y-6);ctx.lineTo(x+6,y+6);ctx.stroke();
+    }
+    ctx.restore();
+  }
+  if(flashT>0){
+    ctx.fillStyle="rgba(240,246,255,"+clamp(flashT*0.85,0,0.62)+")";
+    ctx.fillRect(0,0,W,H);
+    /* 锯齿闪电 */
+    const rnd=RNG(Math.floor(boltSeed*1000)+7);
+    let lx=W*(0.24+rnd()*0.52),ly=24;
+    ctx.strokeStyle="#fffbe8";ctx.lineWidth=4;ctx.shadowColor="#ffe95c";ctx.shadowBlur=18;
+    ctx.beginPath();ctx.moveTo(lx,ly);
+    while(ly<H*0.52){lx+=(rnd()-0.5)*86;ly+=34+rnd()*42;ctx.lineTo(lx,ly);}
+    ctx.stroke();ctx.shadowBlur=0;
+  }
+  if(type==="engine"){
+    /* 左翼发动机火光与黑烟 */
+    const ex=196,ey=H-196;
+    for(let i=0;i<22;i++){
+      const p=(timeNow*1.7+i/22)%1;
+      ctx.fillStyle="rgba(40,40,46,"+(0.5*(1-p))+")";
+      ctx.beginPath();ctx.arc(ex-p*230,ey-p*52,9+p*38,0,TAU);ctx.fill();
+    }
+    const fg=ctx.createRadialGradient(ex,ey,2,ex,ey,64);
+    fg.addColorStop(0,"rgba(255,240,170,.95)");fg.addColorStop(0.4,"rgba(255,130,40,.8)");
+    fg.addColorStop(1,"rgba(255,60,30,0)");
+    ctx.fillStyle=fg;ctx.beginPath();ctx.arc(ex,ey,64,0,TAU);ctx.fill();
+  }
+}
+
+/* ---------------- 驾驶舱：机鼻 / 双翼 / 仪表板 ---------------- */
+function drawCockpit(){
+  const bobY=Math.sin(timeNow*2.1)*1.6+(S.airborne?0:Math.sin(timeNow*17)*S.speed*0.008);
+  /* 双翼 + 发动机 + 翼尖灯（第一人称必须看得见） */
+  for(const side of[-1,1]){
+    const rootX=W/2+side*105,rootY=H-150+bobY,tipX=W/2+side*652,tipY=H-344+bobY-side*S.roll*0.9;
+    const grad=ctx.createLinearGradient(rootX,rootY,tipX,tipY);
+    grad.addColorStop(0,"#d7e1ec");grad.addColorStop(0.55,"#aebfd2");grad.addColorStop(1,"#7d92a8");
+    ctx.fillStyle=grad;ctx.beginPath();
+    ctx.moveTo(rootX,rootY);ctx.lineTo(tipX,tipY);
+    ctx.lineTo(tipX-side*6,tipY+46);ctx.lineTo(rootX+side*40,rootY+34);
+    ctx.closePath();ctx.fill();
+    ctx.strokeStyle="rgba(40,60,90,.5)";ctx.lineWidth=1.6;ctx.stroke();
+    /* 翼面线条与襟翼 */
+    ctx.strokeStyle="rgba(70,95,125,.55)";ctx.lineWidth=1.4;
+    for(let i=1;i<=4;i++){
+      const t=i/5,x=lerp(rootX,tipX,t),y=lerp(rootY,tipY,t);
+      ctx.beginPath();ctx.moveTo(x,y+3);ctx.lineTo(x+side*14,y+34);ctx.stroke();
+    }
+    const flapY=S.flaps*9;
+    ctx.fillStyle="#93a9c0";ctx.beginPath();
+    ctx.moveTo(lerp(rootX,tipX,0.16),lerp(rootY,tipY,0.16)+36);
+    ctx.lineTo(lerp(rootX,tipX,0.52),lerp(rootY,tipY,0.52)+32+flapY);
+    ctx.lineTo(lerp(rootX,tipX,0.52),lerp(rootY,tipY,0.52)+44+flapY);
+    ctx.lineTo(lerp(rootX,tipX,0.16),lerp(rootY,tipY,0.16)+48);
+    ctx.closePath();ctx.fill();
+    /* 发动机短舱 */
+    const ex=lerp(rootX,tipX,0.42),ey=lerp(rootY,tipY,0.42)+40;
+    ctx.fillStyle="#5d7189";ctx.beginPath();ctx.ellipse(ex,ey,42,25,side*0.10,0,TAU);ctx.fill();
+    ctx.fillStyle="#22314a";ctx.beginPath();ctx.ellipse(ex-side*30,ey-3,15,19,0,0,TAU);ctx.fill();
+    ctx.strokeStyle="rgba(200,225,255,.8)";ctx.lineWidth=2;
+    ctx.beginPath();ctx.ellipse(ex-side*30,ey-3,15,19,0,0,TAU);ctx.stroke();
+    for(let b=0;b<6;b++){
+      const a=timeNow*(6+S.throttle*36)+b*TAU/6;
+      ctx.strokeStyle="rgba(180,205,230,.75)";ctx.lineWidth=2.4;ctx.beginPath();
+      ctx.moveTo(ex-side*30,ey-3);
+      ctx.lineTo(ex-side*30+Math.cos(a)*12,ey-3+Math.sin(a)*16);ctx.stroke();
+    }
+    /* 小翼 + 航行灯：左红右绿，频闪白 */
+    ctx.fillStyle="#3a7bd5";ctx.beginPath();
+    ctx.moveTo(tipX,tipY+4);ctx.lineTo(tipX-side*16,tipY-40);
+    ctx.lineTo(tipX-side*30,tipY-38);ctx.lineTo(tipX-side*12,tipY+22);
+    ctx.closePath();ctx.fill();
+    ctx.fillStyle=side<0?"#ff4a3c":"#35e065";
+    ctx.shadowColor=ctx.fillStyle;ctx.shadowBlur=15;
+    ctx.beginPath();ctx.arc(tipX-side*10,tipY+8,5.4,0,TAU);ctx.fill();
+    if(Math.sin(timeNow*4.4)>0.86){ctx.fillStyle="#ffffff";
+      ctx.beginPath();ctx.arc(tipX-side*10,tipY+8,8,0,TAU);ctx.fill();}
+    ctx.shadowBlur=0;
+  }
+  /* 机鼻：中央下方，必须露在画面里 */
+  const noseGrad=ctx.createLinearGradient(W/2,H-236,W/2,H-118);
+  noseGrad.addColorStop(0,"#eef3f8");noseGrad.addColorStop(0.6,"#c3d2e2");noseGrad.addColorStop(1,"#8fa6bd");
+  ctx.fillStyle=noseGrad;ctx.beginPath();
+  ctx.moveTo(W/2-118,H-118+bobY);
+  ctx.quadraticCurveTo(W/2-96,H-208+bobY,W/2,H-226+bobY);
+  ctx.quadraticCurveTo(W/2+96,H-208+bobY,W/2+118,H-118+bobY);
+  ctx.closePath();ctx.fill();
+  ctx.strokeStyle="rgba(50,75,105,.55)";ctx.lineWidth=1.8;ctx.stroke();
+  ctx.fillStyle="#3a7bd5";ctx.beginPath();
+  ctx.moveTo(W/2-118,H-140+bobY);ctx.quadraticCurveTo(W/2,H-176+bobY,W/2+118,H-140+bobY);
+  ctx.lineTo(W/2+118,H-126+bobY);ctx.quadraticCurveTo(W/2,H-162+bobY,W/2-118,H-126+bobY);
+  ctx.closePath();ctx.fill();
+  text("CS-320 · 空难模拟器",W/2,H-192+bobY,14,"#33506e","center","800");
+  if(S.activeHaz&&S.activeHaz.type==="hail"){
+    ctx.strokeStyle="rgba(255,255,255,.85)";ctx.lineWidth=1.3;
+    for(let i=0;i<9;i++){const x=W/2-80+hash2(i,3)*160,y=H-218+hash2(i,9)*66;
+      ctx.beginPath();ctx.moveTo(x-8,y);ctx.lineTo(x+8,y+5);
+      ctx.moveTo(x,y-7);ctx.lineTo(x+3,y+8);ctx.stroke();}
+  }
+  /* 风挡框架柱 */
+  ctx.fillStyle="#1c2738";
+  for(const side of[-1,1]){
+    ctx.beginPath();
+    ctx.moveTo(W/2+side*640,0);ctx.lineTo(W/2+side*592,0);
+    ctx.lineTo(W/2+side*448,H-150);ctx.lineTo(W/2+side*492,H-150);
+    ctx.closePath();ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(W/2+side*212,0);ctx.lineTo(W/2+side*240,0);
+    ctx.lineTo(W/2+side*252,H-150);ctx.lineTo(W/2+side*222,H-150);
+    ctx.closePath();ctx.fill();
+  }
+  ctx.fillRect(0,0,W,26);
+  ctx.fillStyle="#141e2e";ctx.fillRect(0,H-154,W,10);
+}
+function gauge(cx,cy,r,label,valueText,frac,color){
+  ctx.fillStyle="#0d1626";ctx.beginPath();ctx.arc(cx,cy,r,0,TAU);ctx.fill();
+  ctx.strokeStyle="#3d5878";ctx.lineWidth=2.4;ctx.stroke();
+  for(let i=0;i<=10;i++){
+    const a=rad(135+i*27);
+    ctx.strokeStyle=i%5===0?"#cfe6ff":"#5d7d9e";ctx.lineWidth=i%5===0?2.4:1.3;
+    ctx.beginPath();
+    ctx.moveTo(cx+Math.cos(a)*(r-7),cy+Math.sin(a)*(r-7));
+    ctx.lineTo(cx+Math.cos(a)*(r-2),cy+Math.sin(a)*(r-2));ctx.stroke();
+  }
+  const a=rad(135+clamp(frac,0,1)*270);
+  ctx.strokeStyle=color;ctx.lineWidth=3.4;ctx.beginPath();
+  ctx.moveTo(cx,cy);ctx.lineTo(cx+Math.cos(a)*(r-11),cy+Math.sin(a)*(r-11));ctx.stroke();
+  ctx.fillStyle="#dbe9f7";ctx.beginPath();ctx.arc(cx,cy,4.4,0,TAU);ctx.fill();
+  text(label,cx,cy+r*0.52,11,"#8fb4d8","center","700");
+  mono(valueText,cx,cy+r*0.80,13,"#ffffff","center");
+}
+function drawAttitude(cx,cy,r){
+  ctx.save();ctx.beginPath();ctx.arc(cx,cy,r,0,TAU);ctx.clip();
+  ctx.translate(cx,cy);ctx.rotate(rad(-S.roll));
+  const off=S.pitch*2.1;
+  ctx.fillStyle="#2f7fd0";ctx.fillRect(-r*1.5,-r*1.5+off,r*3,r*1.5);
+  ctx.fillStyle="#8a6238";ctx.fillRect(-r*1.5,off,r*3,r*1.5);
+  ctx.strokeStyle="#fff";ctx.lineWidth=2.4;
+  ctx.beginPath();ctx.moveTo(-r*1.5,off);ctx.lineTo(r*1.5,off);ctx.stroke();
+  ctx.lineWidth=1.5;
+  for(const d of[-20,-10,10,20]){
+    const y=off-d*2.1,w=d%20===0?r*0.34:r*0.2;
+    ctx.beginPath();ctx.moveTo(-w,y);ctx.lineTo(w,y);ctx.stroke();
+  }
+  ctx.restore();
+  ctx.strokeStyle="#3d5878";ctx.lineWidth=2.6;
+  ctx.beginPath();ctx.arc(cx,cy,r,0,TAU);ctx.stroke();
+  /* 固定飞机符号 */
+  ctx.strokeStyle="#ffd23f";ctx.lineWidth=3.6;ctx.beginPath();
+  ctx.moveTo(cx-r*0.62,cy);ctx.lineTo(cx-r*0.2,cy);ctx.lineTo(cx-r*0.2,cy+7);
+  ctx.moveTo(cx+r*0.62,cy);ctx.lineTo(cx+r*0.2,cy);ctx.lineTo(cx+r*0.2,cy+7);
+  ctx.stroke();ctx.fillStyle="#ffd23f";
+  ctx.beginPath();ctx.arc(cx,cy,3.6,0,TAU);ctx.fill();
+  for(const d of[-30,-15,0,15,30]){
+    const a=rad(-90+d);
+    ctx.strokeStyle="#cfe6ff";ctx.lineWidth=2;ctx.beginPath();
+    ctx.moveTo(cx+Math.cos(a)*(r-8),cy+Math.sin(a)*(r-8));
+    ctx.lineTo(cx+Math.cos(a)*(r-2),cy+Math.sin(a)*(r-2));ctx.stroke();
+  }
+  text("姿态 ATT",cx,cy+r+11,11,"#8fb4d8","center","700");
+}
+function drawCompass(cx,cy,r){
+  ctx.fillStyle="#0d1626";ctx.beginPath();ctx.arc(cx,cy,r,0,TAU);ctx.fill();
+  ctx.strokeStyle="#3d5878";ctx.lineWidth=2.4;ctx.stroke();
+  const names=["N 北","03","06","E 东","12","15","S 南","21","24","W 西","30","33"];
+  for(let i=0;i<36;i++){
+    const a=rad(i*10-S.heading-90);
+    ctx.strokeStyle=i%9===0?"#ffd23f":"#7d9cbd";ctx.lineWidth=i%9===0?2.6:1.3;
+    ctx.beginPath();
+    ctx.moveTo(cx+Math.cos(a)*(r-9),cy+Math.sin(a)*(r-9));
+    ctx.lineTo(cx+Math.cos(a)*(r-3),cy+Math.sin(a)*(r-3));ctx.stroke();
+    if(i%3===0){
+      ctx.fillStyle=i%9===0?"#ffd23f":"#cfe6ff";
+      ctx.font="700 11px sans-serif";ctx.textAlign="center";ctx.textBaseline="middle";
+      ctx.fillText(names[i/3],cx+Math.cos(a)*(r-19),cy+Math.sin(a)*(r-19));
+    }
+  }
+  /* 航线方位标记 */
+  const ra=rad(route.bearing-S.heading-90);
+  ctx.fillStyle="#35e065";ctx.beginPath();
+  ctx.moveTo(cx+Math.cos(ra)*(r-4),cy+Math.sin(ra)*(r-4));
+  ctx.lineTo(cx+Math.cos(ra+0.16)*(r-15),cy+Math.sin(ra+0.16)*(r-15));
+  ctx.lineTo(cx+Math.cos(ra-0.16)*(r-15),cy+Math.sin(ra-0.16)*(r-15));
+  ctx.closePath();ctx.fill();
+  ctx.fillStyle="#ff5a4e";ctx.beginPath();
+  ctx.moveTo(cx,cy-r+1);ctx.lineTo(cx-6,cy-r+13);ctx.lineTo(cx+6,cy-r+13);
+  ctx.closePath();ctx.fill();
+  mono(pad(S.heading,3)+"°",cx,cy+4,16,"#ffffff","center");
+  text("航向 HDG",cx,cy+r+11,11,"#8fb4d8","center","700");
+}
+function drawPanel(){
+  const y0=H-144;
+  const g=ctx.createLinearGradient(0,y0,0,H);
+  g.addColorStop(0,"#26344a");g.addColorStop(0.14,"#1a2639");g.addColorStop(1,"#0d1626");
+  ctx.fillStyle=g;ctx.fillRect(0,y0,W,144);
+  ctx.strokeStyle="#3d5878";ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(0,y0);ctx.lineTo(W,y0);ctx.stroke();
+  /* 螺丝与面板分区 */
+  ctx.fillStyle="#546e8e";
+  for(let x=22;x<W;x+=118){ctx.beginPath();ctx.arc(x,y0+11,3,0,TAU);ctx.fill();
+    ctx.beginPath();ctx.arc(x,H-10,3,0,TAU);ctx.fill();}
+  const cy=y0+66;
+  drawAttitude(300,cy,52);
+  gauge(432,cy,48,"速度 SPD 节",fmt(S.speed),S.speed/360,S.speed>330?"#ff5a4e":"#7ee0ff");
+  gauge(556,cy,48,"高度 ALT 英尺",fmt(S.alt),S.alt/9800,"#7dff9a");
+  drawCompass(680,cy,52);
+  gauge(806,cy,48,"油量 FUEL %",fmt(S.fuel),S.fuel/100,S.fuel<22?"#ff5a4e":"#ffb37e");
+  gauge(922,cy,48,"机体 HULL %",fmt(S.hull),S.hull/100,S.hull<45?"#ff5a4e":"#c9a7ff");
+  /* 垂直速度条 */
+  panel(986,y0+14,66,116,0.55);
+  text("升降率",1019,y0+27,11,"#8fb4d8","center","700");
+  const vsFrac=clamp(S.vs/3000,-1,1);
+  ctx.fillStyle="#22314a";ctx.fillRect(1012,y0+38,14,66);
+  ctx.fillStyle=S.vs>=0?"#35e065":"#ff9d5c";
+  if(S.vs>=0)ctx.fillRect(1012,y0+71-vsFrac*33,14,vsFrac*33);
+  else ctx.fillRect(1012,y0+71,14,-vsFrac*33);
+  ctx.strokeStyle="#cfe6ff";ctx.beginPath();
+  ctx.moveTo(1006,y0+71);ctx.lineTo(1032,y0+71);ctx.stroke();
+  mono((S.vs>=0?"+":"")+fmt(S.vs),1019,y0+118,12,"#fff","center");
+  /* 油门杆 */
+  panel(1066,y0+14,62,116,0.55);
+  text("油门",1097,y0+27,11,"#8fb4d8","center","700");
+  ctx.fillStyle="#22314a";rr(1088,y0+38,18,68,8);ctx.fill();
+  ctx.fillStyle=S.throttle>0.9?"#ff5a4e":"#ffd23f";
+  rr(1084,y0+38+(1-S.throttle)*56,26,14,5);ctx.fill();
+  mono(fmt(S.throttle*100)+"%",1097,y0+118,12,"#fff","center");
+  /* 警告灯阵列 */
+  const lamps=[
+    ["失速",S.warnLights.stall,"#ff5a4e"],["起落架",S.warnLights.gear,"#ff5a4e"],
+    ["地形",S.warnLights.terrain,"#ffd23f"],["低油",S.warnLights.fuel,"#ffd23f"],
+    ["发动机",S.warnLights.engine,"#ff5a4e"],["结冰",S.warnLights.ice,"#7ee0ff"],
+    ["超速进近",S.warnLights.speed,"#ffd23f"],["机体",S.warnLights.hull,"#ff5a4e"]];
+  lamps.forEach((lamp,i)=>{
+    const x=30+(i%2)*92,y=y0+22+Math.floor(i/2)*30;
+    const on=lamp[1]&&Math.sin(timeNow*7)>-0.35;
+    ctx.fillStyle=on?lamp[2]:"rgba(70,90,115,.55)";
+    if(on){ctx.shadowColor=lamp[2];ctx.shadowBlur=13;}
+    rr(x,y,84,23,5);ctx.fill();ctx.shadowBlur=0;
+    text(lamp[0],x+42,y+12,12.5,on?"#14100a":"#7d95b2","center","800");
+  });
+  /* 驾驶盘（随坡度/俯仰转动） */
+  ctx.save();ctx.translate(1148,y0+82);ctx.rotate(rad(S.roll*0.85));
+  ctx.strokeStyle="#0a0f18";ctx.lineWidth=13;ctx.beginPath();
+  ctx.arc(0,10,42,Math.PI*0.08,Math.PI*0.92);ctx.stroke();
+  ctx.strokeStyle="#31435e";ctx.lineWidth=8;ctx.beginPath();
+  ctx.moveTo(-42,-4);ctx.lineTo(42,-4);ctx.moveTo(0,-4);ctx.lineTo(0,22);ctx.stroke();
+  ctx.fillStyle="#3a7bd5";ctx.beginPath();ctx.arc(0,2,12,0,TAU);ctx.fill();
+  text("CS",0,2,10,"#fff","center","800");
+  ctx.restore();
+  text("驾驶盘",1148,y0+136,11,"#8fb4d8","center","700");
+  /* 起落架三绿灯 + 襟翼指示 */
+  text("起落架",1162,y0+24,11,"#8fb4d8","center","700");
+  for(let i=0;i<3;i++){
+    ctx.fillStyle=S.gear?"#35e065":"#3a4a5e";
+    if(S.gear){ctx.shadowColor="#35e065";ctx.shadowBlur=9;}
+    ctx.beginPath();ctx.arc(1136+i*26,y0+42,7.4,0,TAU);ctx.fill();ctx.shadowBlur=0;
+  }
+  text("襟翼 "+["收起","起飞","着陆"][S.flaps],1162,y0+60,12,
+    S.flaps===2?"#7dff9a":"#cfe6ff","center","800");
+}
+
+/* ---------------- HUD / 航线图 / 日志 ---------------- */
+function bar(x,y,w,h,frac,color,label,value){
+  text(label,x,y+h/2,12,"#a9c6e2","left","700");
+  ctx.fillStyle="rgba(20,34,54,.85)";rr(x+52,y,w,h,5);ctx.fill();
+  ctx.fillStyle=color;if(frac>0.01){rr(x+52,y,Math.max(7,w*clamp(frac,0,1)),h,5);ctx.fill();}
+  mono(value,x+58+w,y+h/2,12.5,"#fff","left");
+}
+function drawHUD(){
+  /* 左上：大号飞行数据 */
+  panel(16,38,330,150);
+  text("✈ "+route.code+"  "+route.from+" → "+route.to,28,56,13.5,"#ffe9a8","left","800");
+  mono("ALT "+pad(S.alt,5)+" ft",28,84,25,"#7dff9a");
+  mono("SPD "+pad(S.speed,3)+" kt",28,112,25,"#7ee0ff");
+  mono("HDG "+pad(S.heading,3)+"°  VS "+(S.vs>=0?"+":"")+fmt(S.vs),28,140,17,"#ffffff");
+  bar(28,154,118,13,S.fuel/100,S.fuel<22?"#ff5a4e":"#ffb37e","油量",fmt(S.fuel)+"%");
+  bar(28,170,118,13,S.hull/100,S.hull<45?"#ff5a4e":"#c9a7ff","机体",fmt(S.hull)+"%");
+  /* 顶中：阶段与目标 */
+  panel(404,38,472,58);
+  text(S.phase,640,56,19,"#ffffff","center","800");
+  const remain=Math.max(0,(1-S.prog)*route.dist);
+  text("距 "+route.to+" "+fmt(remain,1)+" 海里 · 检查环 "+S.ringHit+"/"+RINGS_PER_ROUTE+
+       " · 乘客心情 "+fmt(S.mood)+" · 得分 "+fmt(S.score),640,81,14.5,"#bfe0ff","center","700");
+  /* 进度条 */
+  ctx.fillStyle="rgba(20,34,54,.9)";rr(424,88,432,6,3);ctx.fill();
+  ctx.fillStyle="#35e065";rr(424,88,432*clamp(S.prog,0,1),6,3);ctx.fill();
+  ctx.fillStyle="#ffd23f";ctx.beginPath();
+  ctx.arc(424+432*clamp(S.prog,0,1),91,5,0,TAU);ctx.fill();
+  /* 危险横幅 */
+  if(S.activeHaz){
+    const def=HAZARDS[S.activeHaz.type];
+    const blink=Math.sin(timeNow*6)>-0.55;
+    ctx.fillStyle=blink?"rgba(120,18,14,.88)":"rgba(70,10,10,.88)";
+    rr(330,106,620,52,10);ctx.fill();
+    ctx.strokeStyle=def.color;ctx.lineWidth=2.2;ctx.stroke();
+    text(def.icon+" "+def.name+"  剩余 "+fmt(Math.max(0,S.activeHaz.active))+" 秒",
+      640,124,19,def.color,"center","800");
+    text("处置："+def.tip,640,145,14.5,"#ffe9e0","center","700");
+  }else if(S.msgT>0&&S.msg){
+    panel(360,106,560,38,0.72);
+    text(S.msg,640,125,17,S.msgColor,"center","800");
+  }
+  /* 左下：事件日志 */
+  panel(16,426,404,134,0.60);
+  text("📻 驾驶舱日志 COCKPIT LOG",28,442,13,"#9fe8ff","left","800");
+  const lines=S.log.slice(-5);
+  lines.forEach((entry,i)=>{
+    const y=464+i*20;
+    text(entry.who,28,y,12.5,"#8fb4d8","left","800");
+    let str=entry.text; if(str.length>34)str=str.slice(0,34)+"…";
+    text(str,76,y,12.5,entry.color,"left","600");
+  });
+  /* 右下：检查单 + 操作提示 */
+  panel(872,464,392,96,0.60);
+  text("✅ "+S.checklistMsg,886,482,14.5,"#7dff9a","left","800");
+  text("↑↓/WS 拉杆推杆 · ←→/AD 坡度 · Shift/Ctrl 油门",886,505,13,"#cfe6ff","left","600");
+  text("G 起落架 · F 襟翼 · Space 减速板/刹车 · 点击画面=鼠标驾驶",886,526,13,"#cfe6ff","left","600");
+  text("P 暂停 · R 重飞 · M 静音"+(muted?"（已静音）":"")+
+       " · 乘客 "+route.pax+" 人 · 货物 "+route.cargo,886,547,13,"#8fb4d8","left","600");
+  /* 失速大警告 */
+  if(S.stall&&Math.sin(timeNow*8)>-0.3){
+    ctx.fillStyle="rgba(160,20,14,.9)";rr(500,196,280,46,10);ctx.fill();
+    text("⚠ 失速 STALL — 推杆加速！",640,219,20,"#fff","center","800");
+  }
+  if(mouse.steer){
+    ctx.strokeStyle="rgba(126,224,255,.9)";ctx.lineWidth=2;
+    ctx.beginPath();ctx.arc(mouse.x,mouse.y,15,0,TAU);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(mouse.x-24,mouse.y);ctx.lineTo(mouse.x+24,mouse.y);
+    ctx.moveTo(mouse.x,mouse.y-24);ctx.lineTo(mouse.x,mouse.y+24);ctx.stroke();
+  }
+}
+function drawMinimap(){
+  const x=1012,y=38,w=252,h=252;
+  panel(x,y,w,h,0.72);
+  text("🗺 航线图 ROUTE MAP",x+14,y+19,13.5,"#9fe8ff","left","800");
+  mono(route.code,x+w-14,y+19,13,"#ffe9a8","right");
+  /* 地貌底纹：海岸/湖泊/山地/沙漠 */
+  const mx=x+26,my=y+h-44,mw=w-52,mh=h-100;
+  if(route.biome==="coast"||route.biome==="lake"){
+    ctx.fillStyle="rgba(43,134,201,.55)";
+    ctx.beginPath();ctx.moveTo(mx+mw*0.62,my-mh);
+    for(let i=0;i<=8;i++)ctx.lineTo(mx+mw*(0.62+Math.sin(i*1.7+route.seed)*0.10),my-mh+mh*i/8);
+    ctx.lineTo(mx+mw,my);ctx.lineTo(mx+mw,my-mh);ctx.closePath();ctx.fill();
+  }
+  if(route.biome==="mountain"){
+    ctx.fillStyle="rgba(150,160,150,.5)";
+    for(let i=0;i<16;i++){
+      const px=mx+hash2(i,route.seed)*mw,py=my-hash2(i,route.seed+3)*mh;
+      ctx.beginPath();ctx.moveTo(px,py-13);ctx.lineTo(px-11,py+7);ctx.lineTo(px+11,py+7);
+      ctx.closePath();ctx.fill();
+    }
+  }
+  if(route.biome==="desert"){
+    ctx.strokeStyle="rgba(227,189,125,.65)";ctx.lineWidth=2.4;
+    for(let i=0;i<6;i++){ctx.beginPath();
+      for(let px=0;px<=mw;px+=14)
+        ctx.lineTo(mx+px,my-i*mh/6+Math.sin(px*0.06+i*2)*6);
+      ctx.stroke();}
+  }
+  /* 河流 */
+  ctx.strokeStyle="rgba(90,180,240,.8)";ctx.lineWidth=2.6;ctx.beginPath();
+  for(let i=0;i<=24;i++){
+    const t=i/24,px=mx+mw/2+riverX(t)/11000*mw,py=my-t*mh;
+    i?ctx.lineTo(px,py):ctx.moveTo(px,py);
+  }
+  ctx.stroke();
+  /* 航线与检查环点 */
+  ctx.strokeStyle="rgba(255,210,63,.9)";ctx.lineWidth=2.4;ctx.setLineDash([6,5]);
+  ctx.beginPath();ctx.moveTo(mx+mw/2,my);ctx.lineTo(mx+mw/2,my-mh);ctx.stroke();
+  ctx.setLineDash([]);
+  for(const ring of S.rings){
+    const px=mx+mw/2+ring.x/5200*mw,py=my-ring.t*mh;
+    ctx.fillStyle=ring.state==="hit"?"#35e065":ring.state==="miss"?"#5d6b7a":"rgba(126,224,255,.9)";
+    ctx.beginPath();ctx.arc(px,py,ring.state==="wait"?2.2:3,0,TAU);ctx.fill();
+  }
+  /* 危险标记（只标前方未触发的，避免图面拥挤） */
+  let shownHaz=0;
+  for(const hz of S.hazards){
+    if(hz.fired&&S.activeHaz!==hz)continue;
+    if(hz.t<S.prog-0.01)continue;
+    if(++shownHaz>7)break;
+    const px=mx+mw/2+Math.sin(hz.t*23)*34,py=my-hz.t*mh;
+    text(HAZARDS[hz.type].icon,px,py,13,"#fff","center","700");
+  }
+  /* 起终点机场 */
+  for(const end of[{t:0,label:route.from},{t:1,label:route.to}]){
+    const py=my-end.t*mh;
+    ctx.fillStyle="#ffd23f";ctx.fillRect(mx+mw/2-13,py-3,26,6);
+    ctx.fillStyle="#fff";for(let i=0;i<4;i++)ctx.fillRect(mx+mw/2-10+i*6,py-1,3.4,2);
+    text((end.t===0?"起 ":"终 ")+end.label,mx+mw/2,py+(end.t===0?-14:14),
+      11.5,"#ffe9a8","center","700");
+  }
+  /* 本机 */
+  const px=mx+mw/2+S.x/5200*mw,py=my-clamp(S.prog,0,1)*mh;
+  ctx.save();ctx.translate(px,py);
+  ctx.rotate(rad(angDiff(S.heading,route.bearing)));
+  ctx.fillStyle="#ffffff";ctx.shadowColor="#7ee0ff";ctx.shadowBlur=9;
+  ctx.beginPath();ctx.moveTo(0,-11);ctx.lineTo(4,5);ctx.lineTo(13,10);ctx.lineTo(13,13);
+  ctx.lineTo(3,10);ctx.lineTo(3,15);ctx.lineTo(-3,15);ctx.lineTo(-3,10);
+  ctx.lineTo(-13,13);ctx.lineTo(-13,10);ctx.lineTo(-4,5);ctx.closePath();ctx.fill();
+  ctx.restore();
+  /* 风向指示 */
+  if(S.wind>0){
+    text("侧风 "+fmt(S.wind)+" 节 "+(S.windDir>0?"→":"←"),x+w/2,y+h-13,13,"#7ee0ff","center","800");
+  }else{
+    text("进度 "+fmt(clamp(S.prog,0,1)*100)+" % · 已飞 "+fmt(S.distFlown,1)+" 海里",
+      x+w/2,y+h-13,12.5,"#a9c6e2","center","700");
+  }
+}
+
+/* ---------------- 标题 / 结算 / 坠毁 ---------------- */
+function drawTitle(){
+  ctx.fillStyle="rgba(6,12,24,.34)";ctx.fillRect(0,26,W,H-170);
+  text("✈ 空难模拟器",640,76,60,"#ffffff","center","800");
+  text("C R A S H   S I M U L A T O R",640,116,23,"#ffd23f","center","800");
+  text("第一人称驾驶舱 · 跑道起飞 · 天气危险 · 平安落地才是真本事",640,144,16.5,"#dbeeff","center","700");
+  /* 规模数字条（真实实现） */
+  panel(300,160,680,42,0.78);
+  text("12 条航线  ·  每条 64 个检查环  ·  10 种天气危险  ·  900 处沿途地景",
+    640,181,18,"#7dff9a","center","800");
+  text("雷暴 · 侧风 · 结冰 · 浓雾 · 鸟群 · 单发失效 · 颠簸 · 冰雹 · 雷电 · 燃油泄漏",
+    640,220,14.5,"#ffb37e","center","700");
+  text("←→↑↓ 选择航线（或点击卡片）",640,244,14,"#cfe6ff","center","700");
+  /* 12 张航线卡 */
+  ROUTES.forEach((r,i)=>{
+    const x=140+(i%4)*252,y=262+Math.floor(i/4)*70,sel=i===routeIdx;
+    ctx.fillStyle=sel?"rgba(255,210,63,.94)":"rgba(10,22,40,.78)";
+    rr(x,y,238,62,10);ctx.fill();
+    ctx.strokeStyle=sel?"#fff3b0":"rgba(140,190,255,.45)";ctx.lineWidth=sel?2.6:1.2;ctx.stroke();
+    const c1=sel?"#241a04":"#ffffff",c2=sel?"#5c4708":"#a9c6e2";
+    text(r.code+"  "+r.from.replace("国际机场","").replace("机场","")+"→"+
+         r.to.replace("国际机场","").replace("机场",""),x+12,y+19,14.5,c1,"left","800");
+    text(r.dist+" 海里 · 航向 "+pad(r.bearing,3)+"° · "+"★".repeat(r.diff)+"☆".repeat(3-r.diff)+
+         " · "+r.pax+" 人",x+12,y+42,11.5,c2,"left","700");
+  });
+  /* 起飞按钮 */
+  const pulse=1+Math.sin(timeNow*3.4)*0.012;
+  ctx.save();ctx.translate(640,500);ctx.scale(pulse,pulse);
+  ctx.fillStyle="#1fa855";rr(-150,-26,300,52,14);ctx.fill();
+  ctx.strokeStyle="#7dff9a";ctx.lineWidth=2.4;ctx.stroke();
+  text("🛫 按 Enter 起飞 TAKE OFF",0,1,21,"#ffffff","center","800");
+  ctx.restore();
+  text("↑↓ 拉杆/推杆 · ←→ 压坡度 · Shift/Ctrl 油门 · G 起落架 · F 襟翼 · Space 减速 · 点击画面开鼠标驾驶",
+    640,544,13.5,"#dbeeff","center","700");
+}
+function drawCoverBanner(){
+  /* 截图封面用： gameplay 之上压小标题，不遮挡密度 */
+  panel(300,150,680,74,0.80);
+  text("✈ 空难模拟器 CRASH SIMULATOR",640,174,30,"#ffffff","center","800");
+  text("12 条航线 · 64 个检查环 · 10 种天气危险 · 第一人称驾驶舱",640,204,16,"#ffd23f","center","800");
+}
+function statRow(label,value,y,color){
+  text(label,452,y,16,"#a9c6e2","left","700");
+  mono(value,828,y,17,color||"#ffffff","right");
+}
+function drawDebrief(){
+  ctx.fillStyle="rgba(6,18,12,.45)";ctx.fillRect(0,26,W,H-170);
+  panel(372,64,536,548,0.92);
+  text("🛬 平安落地 SAFE LANDING",640,102,34,"#7dff9a","center","800");
+  text(route.from+" → "+route.to+" · "+route.code,640,134,16,"#dbeeff","center","700");
+  text(S.grade,640,168,26,"#ffd23f","center","800");
+  const b=S.breakdown||{ring:0,center:0,smooth:0,fuel:0,hull:0,mood:0};
+  statRow("检查环命中 "+S.ringHit+"/"+RINGS_PER_ROUTE,b.ring+" 分",206);
+  statRow("对准跑道中心线",b.center+" 分",234);
+  statRow("柔和接地（下降率 "+fmt(-S.touchdownVS)+" 英尺/分）",b.smooth+" 分",262);
+  statRow("剩余燃油 "+fmt(S.fuel)+"%",b.fuel+" 分",290);
+  statRow("机体完整 "+fmt(S.hull)+"%",b.hull+" 分",318);
+  statRow("乘客心情 "+fmt(S.mood)+"（晕机 "+S.paxSick+" 人）",b.mood+" 分",346);
+  statRow("最高高度 / 最高速度",fmt(S.maxAlt)+" 英尺 / "+fmt(S.topSpeed)+" 节",374);
+  statRow("飞行距离 / 用时",fmt(S.distFlown,1)+" 海里 / "+fmt(S.t)+" 秒",402);
+  statRow("复飞次数",S.goArounds+" 次",430);
+  ctx.strokeStyle="rgba(140,190,255,.4)";ctx.beginPath();
+  ctx.moveTo(452,452);ctx.lineTo(828,452);ctx.stroke();
+  text("总分 TOTAL",452,480,20,"#ffe9a8","left","800");
+  mono(fmt(S.score),828,480,30,"#ffd23f","right");
+  text(route.pax+" 名乘客平安抵达，货物「"+route.cargo+"」完好无损。",640,518,15,"#cfe6ff","center","700");
+  text("塔台：漂亮的落地，机长。欢迎回家。",640,544,15,"#9fe8ff","center","700");
+  ctx.fillStyle="#1fa855";rr(440,596,200,50,12);ctx.fill();
+  text("R 再飞一次",540,621,18,"#fff","center","800");
+  ctx.fillStyle="#2c4a6e";rr(660,596,180,50,12);ctx.fill();
+  text("T 换航线",750,621,18,"#fff","center","800");
+}
+function drawCrash(){
+  ctx.fillStyle="rgba(30,6,6,.52)";ctx.fillRect(0,26,W,H-170);
+  panel(372,84,536,528,0.93);
+  text("💥 空难报告 CRASH REPORT",640,124,33,"#ff7a6b","center","800");
+  text(route.from+" → "+route.to+" · "+route.code,640,156,16,"#dbeeff","center","700");
+  /* 原因自动换行 */
+  const reason=S.crashReason;let line="",yy=196;
+  for(const ch of reason){
+    if((line+ch).length>26){text(line,640,yy,17,"#ffe9e0","center","700");yy+=26;line="";}
+    line+=ch;
+  }
+  if(line)text(line,640,yy,17,"#ffe9e0","center","700");
+  statRow("坠毁前进度",fmt(clamp(S.prog,0,1)*100)+"%",yy+48);
+  statRow("检查环命中",S.ringHit+"/"+RINGS_PER_ROUTE,yy+78);
+  statRow("机体完整 / 剩余油量",fmt(S.hull)+"% / "+fmt(S.fuel)+"%",yy+108);
+  statRow("最高高度 / 最高速度",fmt(S.maxAlt)+" 英尺 / "+fmt(S.topSpeed)+" 节",yy+138);
+  statRow("危险处置（正确/错误秒数）",fmt(S.responseGood)+" / "+fmt(S.responseBad),yy+168);
+  statRow("本局得分",fmt(S.score)+" 分",yy+198,"#ffd23f");
+  text("黑匣子已回收。记住警告提示，下一次把乘客安全带回家。",640,yy+240,15,"#ffb37e","center","700");
+  ctx.fillStyle="#c0392b";rr(440,596,200,50,12);ctx.fill();
+  text("R 重新起飞",540,621,18,"#fff","center","800");
+  ctx.fillStyle="#2c4a6e";rr(660,596,180,50,12);ctx.fill();
+  text("T 换航线",750,621,18,"#fff","center","800");
+}
+function drawPaused(){
+  ctx.fillStyle="rgba(6,12,24,.55)";ctx.fillRect(0,26,W,H-170);
+  panel(440,250,400,190,0.92);
+  text("⏸ 已暂停 PAUSED",640,300,32,"#ffffff","center","800");
+  text("按 P 继续飞行",640,344,18,"#bfe0ff","center","700");
+  text("↑↓ 俯仰 · ←→ 坡度 · Shift/Ctrl 油门",640,380,15,"#8fb4d8","center","600");
+  text("G 起落架 · F 襟翼 · Space 减速 · R 重飞",640,404,15,"#8fb4d8","center","600");
+}
+
+/* ---------------- 主渲染 ---------------- */
+function render(){
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  if(shakeT>0){
+    const m=shakeT*9;
+    ctx.translate((Math.random()-0.5)*m,(Math.random()-0.5)*m);
+  }
+  /* 世界随坡度倾斜（地平线反向滚转） */
+  ctx.save();
+  ctx.translate(W/2,H*0.42);ctx.rotate(rad(-S.roll*0.82));ctx.translate(-W/2,-H*0.42);
+  drawSky();
+  drawGround();
+  drawRunway(0.004,false);
+  drawRunway(0.996,true);
+  drawScenery();
+  drawRings();
+  drawClouds();
+  drawBirdsAndTraffic();
+  ctx.restore();
+  drawWeatherFX();
+  drawCockpit();
+  drawPanel();
+  if(state!=="title"){drawHUD();drawMinimap();}
+  if(shotMode==="cover")drawCoverBanner();
+  if(state==="title")drawTitle();
+  if(state==="debrief")drawDebrief();
+  if(state==="crash")drawCrash();
+  if(state==="paused")drawPaused();
+  ctx.restore();
+  /* 暗角 */
+  const vg=ctx.createRadialGradient(W/2,H/2,H*0.42,W/2,H/2,H*0.86);
+  vg.addColorStop(0,"rgba(0,0,0,0)");vg.addColorStop(1,"rgba(0,0,0,.30)");
+  ctx.fillStyle=vg;ctx.fillRect(0,0,W,H);
+}
+function frame(ts){
+  requestAnimationFrame(frame);
+  if(!lastTs)lastTs=ts;
+  let dt=Math.min(0.05,(ts-lastTs)/1000);lastTs=ts;
+  timeNow+=dt;
+  if(shakeT>0)shakeT=Math.max(0,shakeT-dt*1.6);
+  if(flashT>0)flashT=Math.max(0,flashT-dt*1.9);
+  if(shotMode==="storm"){flashT=0.44;shakeT=0.22;}
+  if(state==="title"){
+    /* 标题背景：跑道上待命，仪表通电，轻微呼吸感 */
+    S.t+=dt;S.pitch=Math.sin(timeNow*0.7)*0.7;S.roll=Math.sin(timeNow*0.5)*1.1;
+  }
+  update(dt);
+  render();
+}
+
+/* ---------------- 截图场景（?shot=cover|storm|approach|landing） ---------------- */
+function setupShot(mode){
+  shotMode=mode;
+  if(mode==="cover"){
+    newFlight(0);state="flying";
+    Object.assign(S,{prog:0.0018,x:-30,alt:300,speed:176,heading:route.bearing+2,
+      pitch:6.5,roll:-4,throttle:0.94,vs:1480,fuel:97,hull:100,mood:94,score:620,
+      gear:false,flaps:1,airborne:true,ringHit:0,distFlown:0.5});
+    log("副驾","正上升，收轮完成。金色检查环就在前方。","#7dff9a");
+    banner("离地！沿金色检查环爬升","#7dff9a");
+  }else if(mode==="storm"){
+    newFlight(1);state="flying";
+    Object.assign(S,{prog:0.455,x:230,alt:4680,speed:262,heading:route.bearing-7,
+      pitch:-1,roll:13,throttle:0.78,vs:-260,fuel:57,hull:81,mood:46,score:6840,
+      gear:false,flaps:0,airborne:true,ringHit:27,ringMiss:2,distFlown:77.2,paxSick:6});
+    for(let i=0;i<29;i++)S.rings[i].state=i%13===12?"miss":"hit";
+    const hz=S.hazards[0];hz.type="storm";hz.fired=true;hz.active=19;S.activeHaz=hz;
+    S.warnLights={terrain:true,hull:false,fuel:false};
+    flashT=0.5;boltSeed=42.7;shakeT=0.35;
+    log("警告","雷暴云团：绕开航线中心或下降高度避开雷暴核","#ffd23f");
+    log("乘务长","客舱颠簸严重，乘客系紧安全带！","#ffb37e");
+  }else if(mode==="approach"){
+    newFlight(6);state="flying"; /* 黄昏海岛航线 */
+    Object.assign(S,{prog:0.982,x:90,alt:760,speed:166,heading:route.bearing+3,
+      pitch:-3.2,roll:-4,throttle:0.50,vs:-600,fuel:31,hull:93,mood:78,score:11480,
+      gear:true,flaps:2,airborne:true,ringHit:61,ringMiss:2,distFlown:192.5});
+    for(let i=0;i<63;i++)S.rings[i].state=i%19===18?"miss":"hit";
+    log("塔台",route.to+" 塔台：跑道 "+pad(route.bearing/10,2)+" 可以落地，地面风 090/8。","#9fe8ff");
+    log("副驾","起落架三绿灯，襟翼着陆位，速度 172。","#7dff9a");
+    banner("最后进近：对准跑道中心线","#7dff9a");
+  }else if(mode==="landing"){
+    newFlight(2);state="flying";
+    Object.assign(S,{prog:0.991,x:18,alt:120,speed:154,heading:route.bearing+1,
+      pitch:-1.8,roll:1.5,throttle:0.42,vs:-420,fuel:38,hull:95,mood:88,score:12180,
+      gear:true,flaps:2,airborne:true,ringHit:62,ringMiss:2,distFlown:95.1,
+      maxAlt:6840,topSpeed:318});
+    for(let i=0;i<64;i++)S.rings[i].state=i%23===22?"miss":"hit";
+    log("副驾","50…40…30…拉平，油门收光。","#7dff9a");
+    banner("拉平！轻柔接地","#7dff9a");
+    /* 定格在接地前一瞬并叠加结算预告数据 */
+    setTimeout(()=>{ if(shotMode==="landing"&&state==="flying"){
+      S.prog=0.997;S.alt=0;S.vs=-380;land();
+    }},2600);
+  }
+  S.hazards.forEach(h=>{if(h.t<S.prog&&h!==S.activeHaz)h.fired=true;});
+  S.phase=phaseName();
+  S.checklistMsg=
+    mode==="storm"?"处置：绕开航线中心或下降高度避开雷暴核":
+    mode==="approach"?"检查单：对准跑道中心线，下降率 < 800":
+    mode==="landing"?"检查单：拉平 · 收油门 · 轻柔接地":
+    "检查单：按 G 收起落架，爬升到金色环";
+}
+(function boot(){
+  const params=new URLSearchParams(location.search);
+  const shot=params.get("shot");
+  const routeParam=parseInt(params.get("route")||"0",10);
+  newFlight(isNaN(routeParam)?0:routeParam);
+  if(shot&&["cover","storm","approach","landing"].indexOf(shot)>=0)setupShot(shot);
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
